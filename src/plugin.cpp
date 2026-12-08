@@ -10,13 +10,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -252,6 +255,16 @@ struct Overlay {
     GifPlayback lcd_gif, logo_gif;
     double lcd_started{};
     std::vector<BYTE> pixels = std::vector<BYTE>(width * height * 4);
+    std::vector<BYTE> completed_pixels = std::vector<BYTE>(width * height * 4);
+    std::vector<BYTE> upload_pixels = std::vector<BYTE>(width * height * 4);
+    std::mutex completed_mutex;
+    bool completed_frame{}, hide_completed{}, hide_texture{}, texture_ready{};
+    std::atomic<bool> paint_requested{true};
+    std::mutex work_mutex;
+    std::condition_variable work_ready;
+    float pending_seconds{};
+    bool stopping{};
+    std::thread worker;
     gs_texture_t *texture{};
 };
 
@@ -695,17 +708,36 @@ void update(void *data, obs_data_t *values) {
     overlay.frame_dirty = true;
 }
 
+void run_overlay_worker(Overlay &overlay);
+
 void *create(obs_data_t *values, obs_source_t *) {
     auto overlay = std::make_unique<Overlay>();
     update(overlay.get(), values);
     obs_enter_graphics();
     overlay->texture = gs_texture_create(width, height, GS_BGRA, 1, nullptr, GS_DYNAMIC);
     obs_leave_graphics();
-    return overlay->texture ? overlay.release() : nullptr;
+    if (!overlay->texture)
+        return nullptr;
+    try {
+        overlay->worker = std::thread(run_overlay_worker, std::ref(*overlay));
+    } catch (...) {
+        obs_enter_graphics();
+        gs_texture_destroy(overlay->texture);
+        obs_leave_graphics();
+        blog(LOG_ERROR, "[Gamepad Overlay] Could not start the drawing thread.");
+        return nullptr;
+    }
+    return overlay.release();
 }
 
 void destroy(void *data) {
     std::unique_ptr<Overlay> overlay(static_cast<Overlay *>(data));
+    {
+        std::lock_guard lock(overlay->work_mutex);
+        overlay->stopping = true;
+    }
+    overlay->work_ready.notify_one();
+    overlay->worker.join();
     obs_enter_graphics();
     gs_texture_destroy(overlay->texture);
     obs_leave_graphics();
@@ -841,9 +873,7 @@ void update_void_animation(VoidAnimation &animation, int style, Point input, flo
     animation.last = input;
 }
 
-void tick(void *data, float seconds) {
-    auto &overlay = *static_cast<Overlay *>(data);
-    std::lock_guard lock(overlay.mutex);
+void advance_overlay(Overlay &overlay, float seconds) {
     XINPUT_STATE state{};
     const int slot = overlay.settings.slot;
     const bool connected =
@@ -897,6 +927,15 @@ void tick(void *data, float seconds) {
         overlay.frame_dirty |= previous_time < overlay.trail_visible_until[i];
         trail.push_back({input, overlay.time});
     }
+}
+
+void tick(void *data, float seconds) {
+    auto &overlay = *static_cast<Overlay *>(data);
+    {
+        std::lock_guard lock(overlay.work_mutex);
+        overlay.pending_seconds += seconds;
+    }
+    overlay.work_ready.notify_one();
 }
 
 void circle(Graphics &g, Point p, float radius, Color fill, Color border) {
@@ -1886,16 +1925,61 @@ void paint_frame(Overlay &overlay) {
     }
 }
 
+void run_overlay_worker(Overlay &overlay) {
+    try {
+        for (;;) {
+            float elapsed;
+            {
+                std::unique_lock lock(overlay.work_mutex);
+                overlay.work_ready.wait(lock, [&] { return overlay.stopping || overlay.pending_seconds > 0; });
+                if (overlay.stopping)
+                    return;
+                elapsed = std::exchange(overlay.pending_seconds, 0.f);
+            }
+            std::lock_guard lock(overlay.mutex);
+            advance_overlay(overlay, elapsed);
+            if (!overlay.paint_requested.exchange(false))
+                continue;
+            if (!overlay.frame_dirty)
+                continue;
+            const bool hide = !overlay.connected && overlay.settings.hide;
+            if (!hide)
+                paint_frame(overlay);
+            {
+                std::lock_guard completed(overlay.completed_mutex);
+                overlay.hide_completed = hide;
+                overlay.completed_frame = true;
+                if (!hide)
+                    overlay.pixels.swap(overlay.completed_pixels);
+            }
+            overlay.frame_dirty = false;
+        }
+    } catch (...) {
+        blog(LOG_ERROR, "[Gamepad Overlay] The drawing thread stopped unexpectedly.");
+    }
+}
+
 void render(void *data, gs_effect_t *) {
     auto &overlay = *static_cast<Overlay *>(data);
-    std::lock_guard lock(overlay.mutex);
-    if (!overlay.connected && overlay.settings.hide)
-        return;
-    if (overlay.frame_dirty) {
-        paint_frame(overlay);
-        gs_texture_set_image(overlay.texture, overlay.pixels.data(), width * 4, false);
-        overlay.frame_dirty = false;
+    overlay.paint_requested = true;
+    bool upload = false;
+    {
+        std::unique_lock lock(overlay.completed_mutex, std::try_to_lock);
+        if (lock && overlay.completed_frame) {
+            overlay.hide_texture = overlay.hide_completed;
+            overlay.completed_frame = false;
+            if (!overlay.hide_texture) {
+                overlay.upload_pixels.swap(overlay.completed_pixels);
+                upload = true;
+            }
+        }
     }
+    if (upload) {
+        gs_texture_set_image(overlay.texture, overlay.upload_pixels.data(), width * 4, false);
+        overlay.texture_ready = true;
+    }
+    if (overlay.hide_texture || !overlay.texture_ready)
+        return;
     auto *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
     gs_effect_set_texture(gs_effect_get_param_by_name(effect, "image"), overlay.texture);
     while (gs_effect_loop(effect, "Draw"))
