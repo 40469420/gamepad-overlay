@@ -1,6 +1,7 @@
 #include <obs-module.h>
 #include <graphics/graphics.h>
 #include <util/base.h>
+#include "update-check.hpp"
 
 #include <windows.h>
 #include <objidl.h>
@@ -587,7 +588,8 @@ void update(void *data, obs_data_t *values) {
     settings.grips = obs_data_get_bool(values, "xbox_grips");
     settings.grip_color = color(obs_data_get_int(values, "grip_color"));
     settings.lcd_enabled = obs_data_get_bool(values, "lcd_enabled");
-    settings.lcd_mode = int(obs_data_get_int(values, "lcd_mode"));
+    const auto lcd_mode = obs_data_get_int(values, "lcd_mode");
+    settings.lcd_mode = lcd_mode == 1 || lcd_mode == 2 ? int(lcd_mode) : 0;
     settings.lcd_fill = obs_data_get_int(values, "lcd_fit") == 1;
     const auto pan = [values](const char *key) {
         return float(std::clamp(obs_data_get_int(values, key), -100LL, 100LL)) / 100.f;
@@ -1885,6 +1887,18 @@ bool update_property_visibility(obs_properties_t *props, obs_property_t *, obs_d
     return true;
 }
 
+bool remove_shell_skin(obs_properties_t *, obs_property_t *, void *data) {
+    auto *source = static_cast<obs_source_t *>(data);
+    if (!source)
+        return false;
+
+    auto *settings = obs_source_get_settings(source);
+    obs_data_set_string(settings, "skin", "");
+    obs_source_update(source, settings);
+    obs_data_release(settings);
+    return true;
+}
+
 obs_properties_t *properties(void *) {
     auto *props = obs_properties_create();
     auto *controller = obs_properties_create();
@@ -1931,6 +1945,7 @@ obs_properties_t *properties(void *) {
     obs_properties_add_color(appearance, "glow_color", "Input glow color");
     obs_properties_add_path(appearance, "skin", "Shell skin (800 x 520 transparent PNG)", OBS_PATH_FILE,
                             "PNG images (*.png)", nullptr);
+    obs_properties_add_button(appearance, "remove_skin", "Remove Shell Skin", remove_shell_skin);
     obs_properties_add_bool(display, "lcd_enabled", "Show LCD");
     auto *lcd_mode = obs_properties_add_list(display, "lcd_mode", "LCD content", OBS_COMBO_TYPE_LIST,
                                              OBS_COMBO_FORMAT_INT);
@@ -1960,6 +1975,12 @@ obs_properties_t *properties(void *) {
     obs_properties_add_group(props, "sticks", "Stick wells and trails", OBS_GROUP_NORMAL, sticks);
     obs_properties_add_group(props, "display", "LCD display", OBS_GROUP_NORMAL, display);
     obs_property_set_modified_callback(layout, update_property_visibility);
+    if (has_overlay_update())
+        obs_properties_add_button(props, "open_overlay_release", "Update available - Open GitHub",
+                                  [](obs_properties_t *, obs_property_t *, void *) {
+                                      open_overlay_release();
+                                      return false;
+                                  });
     for (const char *field : {"xbox_grips", "finish", "custom_glow"})
         obs_property_set_modified_callback(obs_properties_get(appearance, field), update_property_visibility);
     for (const char *field : {"lcd_enabled", "lcd_mode", "logo_lcd"})
@@ -1993,7 +2014,11 @@ bool obs_module_load() {
     source.get_width = get_width;
     source.get_height = get_height;
     obs_register_source(&source);
+    start_update_check();
     return true;
 }
 
-void obs_module_unload() { GdiplusShutdown(gdiplus_token); }
+void obs_module_unload() {
+    stop_update_check();
+    GdiplusShutdown(gdiplus_token);
+}

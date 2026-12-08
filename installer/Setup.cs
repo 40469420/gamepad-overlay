@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 internal static class Setup
 {
@@ -12,6 +13,35 @@ internal static class Setup
         @"obs-plugins\64bit\gamepad-overlay.dll"
     };
     private static readonly string[] Resources = { "xbox.png", "dualshock4.png", "gamepad-overlay.dll" };
+
+    private const string ObsExecutable = @"bin\64bit\obs64.exe";
+
+    private static string FindInstalledObs()
+    {
+        foreach (var hive in new[] { RegistryHive.LocalMachine, RegistryHive.CurrentUser })
+        {
+            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                using (var registry = RegistryKey.OpenBaseKey(hive, view))
+                using (var obs = registry.OpenSubKey(@"SOFTWARE\OBS Studio"))
+                {
+                    string folder = obs == null ? null : obs.GetValue(null) as string;
+                    if (IsObsFolder(folder))
+                        return folder;
+                }
+            }
+        }
+
+        string standardFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                                             "obs-studio");
+        return IsObsFolder(standardFolder) ? standardFolder : null;
+    }
+
+    private static bool IsObsFolder(string folder)
+    {
+        return !string.IsNullOrWhiteSpace(folder) && Path.IsPathRooted(folder) &&
+               File.Exists(Path.Combine(folder, ObsExecutable));
+    }
 
     [STAThread]
     private static int Main(string[] args)
@@ -27,13 +57,25 @@ internal static class Setup
             else
             {
                 Application.EnableVisualStyles();
-                using (var dialog = new FolderBrowserDialog())
+                folder = FindInstalledObs();
+                DialogResult selection = folder == null ? DialogResult.No :
+                    MessageBox.Show("OBS Studio was found at:\n\n" + folder + "\n\nInstall here?",
+                                    "Gamepad Overlay Setup", MessageBoxButtons.YesNoCancel,
+                                    MessageBoxIcon.Question);
+                if (selection == DialogResult.Cancel)
+                    return 0;
+                if (selection == DialogResult.No)
                 {
-                    dialog.Description = "Select the OBS Studio folder containing bin, data, and obs-plugins.";
-                    dialog.ShowNewFolderButton = false;
-                    if (dialog.ShowDialog() != DialogResult.OK)
-                        return 0;
-                    folder = dialog.SelectedPath;
+                    using (var dialog = new FolderBrowserDialog())
+                    {
+                        dialog.Description = "Select the OBS Studio folder containing bin, data, and obs-plugins.";
+                        dialog.ShowNewFolderButton = false;
+                        if (folder != null)
+                            dialog.SelectedPath = folder;
+                        if (dialog.ShowDialog() != DialogResult.OK)
+                            return 0;
+                        folder = dialog.SelectedPath;
+                    }
                 }
             }
             Install(Path.GetFullPath(folder));
@@ -52,7 +94,7 @@ internal static class Setup
 
     private static void Install(string root)
     {
-        if (!File.Exists(Path.Combine(root, @"bin\64bit\obs64.exe")))
+        if (!IsObsFolder(root))
             throw new InvalidOperationException("Select a Windows x64 OBS Studio installation folder.");
         if (Process.GetProcessesByName("obs64").Length != 0)
             throw new InvalidOperationException("Close OBS Studio before installing Gamepad Overlay.");
