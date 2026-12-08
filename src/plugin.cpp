@@ -60,9 +60,11 @@ struct Settings {
 
 struct GifPlayback {
     std::unique_ptr<Image> image;
+    std::unique_ptr<Bitmap> scaled_frame;
     std::vector<double> frame_ends;
     double started{};
     UINT frame{};
+    UINT scaled_index{};
 };
 
 constexpr int water_size = 64;
@@ -240,10 +242,13 @@ struct Overlay {
     Settings settings;
     XINPUT_GAMEPAD pad{};
     bool connected{};
+    bool frame_dirty{true};
     double time{};
+    std::array<double, 2> trail_visible_until{};
     std::array<std::deque<Sample>, 2> trails;
     std::unique_ptr<Image> skin;
     std::unique_ptr<Image> artwork;
+    std::unique_ptr<Bitmap> scaled_artwork;
     GifPlayback lcd_gif, logo_gif;
     double lcd_started{};
     std::vector<BYTE> pixels = std::vector<BYTE>(width * height * 4);
@@ -654,6 +659,14 @@ void update(void *data, obs_data_t *values) {
     if (artwork)
         artwork = finish_artwork(*artwork, skin.get(), settings.shell,
                                  settings.lcd_enabled && !settings.playstation, &settings);
+    std::unique_ptr<Bitmap> scaled_artwork;
+    if (artwork) {
+        auto scaled = std::make_unique<Bitmap>(760, 467, PixelFormat32bppPARGB);
+        Graphics graphics(scaled.get());
+        graphics.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        if (graphics.DrawImage(artwork.get(), Rect(0, 0, 760, 467)) == Ok)
+            scaled_artwork = std::move(scaled);
+    }
     std::lock_guard lock(overlay.mutex);
     if (overlay.settings.slot != settings.slot) {
         overlay.pad = {};
@@ -664,17 +677,22 @@ void update(void *data, obs_data_t *values) {
         overlay.void_animation = {};
         for (auto &trail : overlay.trails)
             trail.clear();
+        overlay.trail_visible_until = {};
     }
     if (settings.lcd_path != overlay.settings.lcd_path)
         load_gif(overlay.lcd_gif, settings.lcd_path, overlay.time);
     if (settings.logo_path != overlay.settings.logo_path)
         load_gif(overlay.logo_gif, settings.logo_path, overlay.time);
+    overlay.lcd_gif.scaled_frame.reset();
+    overlay.logo_gif.scaled_frame.reset();
     if (settings.lcd_mode != overlay.settings.lcd_mode || settings.lcd_text != overlay.settings.lcd_text ||
         settings.lcd_enabled != overlay.settings.lcd_enabled)
         overlay.lcd_started = overlay.time;
     overlay.settings = std::move(settings);
     overlay.skin = std::move(skin);
     overlay.artwork = std::move(artwork);
+    overlay.scaled_artwork = std::move(scaled_artwork);
+    overlay.frame_dirty = true;
 }
 
 void *create(obs_data_t *values, obs_source_t *) {
@@ -830,23 +848,33 @@ void tick(void *data, float seconds) {
     const int slot = overlay.settings.slot;
     const bool connected =
         slot >= 0 && slot < XUSER_MAX_COUNT && XInputGetState(DWORD(slot), &state) == ERROR_SUCCESS;
+    const auto pad = connected ? state.Gamepad : XINPUT_GAMEPAD{};
+    overlay.frame_dirty |= connected != overlay.connected ||
+                           std::memcmp(&overlay.pad, &pad, sizeof(pad)) != 0;
     overlay.connected = connected;
-    overlay.pad = connected ? state.Gamepad : XINPUT_GAMEPAD{};
+    overlay.pad = pad;
+    const double previous_time = overlay.time;
     overlay.time += seconds;
-    advance_gif(overlay.lcd_gif, overlay.time);
-    advance_gif(overlay.logo_gif, overlay.time);
+    for (auto *gif : {&overlay.lcd_gif, &overlay.logo_gif}) {
+        const UINT previous_frame = gif->frame;
+        advance_gif(*gif, overlay.time);
+        overlay.frame_dirty |= previous_frame != gif->frame;
+    }
+    overlay.frame_dirty |= overlay.settings.lcd_enabled && overlay.settings.lcd_mode == 2 &&
+                           !overlay.settings.lcd_text.empty();
     for (size_t i = 0; i < overlay.trails.size(); ++i) {
         const int style = overlay.settings.well_style[i];
-        update_void_animation(overlay.void_animation[i], connected ? style : 0, position(overlay.pad, i),
-                              seconds);
+        const Point input = position(overlay.pad, i);
+        overlay.frame_dirty |= style != 0;
+        update_void_animation(overlay.void_animation[i], connected ? style : 0, input, seconds);
         auto &surface = overlay.water[i];
         auto &flow = overlay.well_flow[i];
         if (connected && style == 1)
-            update_water(surface, position(overlay.pad, i), seconds);
+            update_water(surface, input, seconds);
         else if (surface.initialized)
             surface = {};
         if (connected && style > 1)
-            update_well_motion(flow, position(overlay.pad, i), seconds);
+            update_well_motion(flow, input, seconds);
         else
             flow = {};
         auto &trail = overlay.trails[i];
@@ -857,7 +885,17 @@ void tick(void *data, float seconds) {
         while (!trail.empty() &&
                (overlay.time - trail.front().time > overlay.settings.trail_seconds || trail.size() >= 512))
             trail.pop_front();
-        trail.push_back({position(overlay.pad, i), overlay.time});
+        if (!trail.empty()) {
+            const Point last = trail.back().position;
+            const float radius = overlay.artwork ? stick_radius(overlay.settings, i)
+                                                 : (i ? overlay.settings.right_radius : overlay.settings.left_radius);
+            const float threshold = .2f / (radius - 5.f);
+            const float dx = input.x - last.x, dy = input.y - last.y;
+            if (dx * dx + dy * dy >= threshold * threshold)
+                overlay.trail_visible_until[i] = overlay.time + overlay.settings.trail_seconds;
+        }
+        overlay.frame_dirty |= previous_time < overlay.trail_visible_until[i];
+        trail.push_back({input, overlay.time});
     }
 }
 
@@ -1207,18 +1245,19 @@ void stick(Graphics &g, const Overlay &overlay, size_t index, Point center, floa
         const double age = overlay.time - trail[i].time;
         if (age >= overlay.settings.trail_seconds)
             continue;
+        const auto point = [&](size_t j) { return plot(trail[j].position, center, radius - 5); };
+        const Point a = point(i - 1);
+        const Point b = point(i);
+        const float dx = b.x - a.x, dy = b.y - a.y;
+        if (dx * dx + dy * dy < .04f)
+            continue;
+        const Point previous = point(i > 1 ? i - 2 : i - 1);
+        const Point next = point(std::min(i + 1, trail.size() - 1));
         const float remaining = float(1 - age / overlay.settings.trail_seconds);
         Pen pen(Color(BYTE(235 * remaining), accent.GetR(), accent.GetG(), accent.GetB()),
                 1.f + 2.2f * remaining);
         pen.SetStartCap(LineCapRound);
         pen.SetEndCap(LineCapRound);
-        const auto point = [&](size_t j) { return plot(trail[j].position, center, radius - 5); };
-        const Point previous = point(i > 1 ? i - 2 : i - 1);
-        const Point a = point(i - 1);
-        const Point b = point(i);
-        const Point next = point(std::min(i + 1, trail.size() - 1));
-        if (std::hypot(b.x - a.x, b.y - a.y) < .2f)
-            continue;
         g.DrawBezier(&pen, PointF(a.x, a.y),
                      PointF(a.x + (b.x - previous.x) / 6, a.y + (b.y - previous.y) / 6),
                      PointF(b.x - (next.x - a.x) / 6, b.y - (next.y - a.y) / 6), PointF(b.x, b.y));
@@ -1238,17 +1277,32 @@ void lcd_outline(GraphicsPath &path, RectF box, float radius) {
     path.CloseFigure();
 }
 
-void draw_gif(Graphics &g, Image &gif, RectF screen, bool fill, float pan_x, float pan_y) {
+void draw_gif(Graphics &g, GifPlayback &playback, RectF screen, bool fill, float pan_x, float pan_y) {
+    auto &gif = *playback.image;
     const float iw = float(gif.GetWidth()), ih = float(gif.GetHeight());
     const float scale = fill ? std::max(screen.Width / iw, screen.Height / ih)
                              : std::min(screen.Width / iw, screen.Height / ih);
     const float w = iw * scale, h = ih * scale;
     const float x = screen.X + (screen.Width - w) / 2 + screen.Width * pan_x;
     const float y = screen.Y + (screen.Height - h) / 2 + screen.Height * pan_y;
-    g.DrawImage(&gif, RectF(x, y, w, h), 0, 0, iw, ih, UnitPixel);
+    const int left = int(std::floor(screen.X)), top = int(std::floor(screen.Y));
+    if (!playback.scaled_frame || playback.scaled_index != playback.frame) {
+        auto scaled = std::make_unique<Bitmap>(int(std::ceil(screen.GetRight())) - left,
+                                               int(std::ceil(screen.GetBottom())) - top, PixelFormat32bppPARGB);
+        Graphics painter(scaled.get());
+        painter.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        if (painter.DrawImage(&gif, RectF(x - left, y - top, w, h), 0, 0, iw, ih, UnitPixel) != Ok) {
+            g.DrawImage(&gif, RectF(x, y, w, h), 0, 0, iw, ih, UnitPixel);
+            return;
+        }
+        playback.scaled_frame = std::move(scaled);
+        playback.scaled_index = playback.frame;
+    }
+    g.DrawImage(playback.scaled_frame.get(), left, top,
+                int(playback.scaled_frame->GetWidth()), int(playback.scaled_frame->GetHeight()));
 }
 
-void draw_logo_lcd(Graphics &g, const Overlay &overlay) {
+void draw_logo_lcd(Graphics &g, Overlay &overlay) {
     const auto &settings = overlay.settings;
     const float x = 400.f, y = settings.playstation ? 296.f : 118.f;
     const float radius = settings.playstation ? 25.f : 30.f;
@@ -1267,7 +1321,7 @@ void draw_logo_lcd(Graphics &g, const Overlay &overlay) {
     SolidBrush black(Color(255, 8, 10, 14));
     g.FillEllipse(&black, screen);
     if (overlay.logo_gif.image)
-        draw_gif(g, *overlay.logo_gif.image, screen, true, settings.logo_pan_x, settings.logo_pan_y);
+        draw_gif(g, overlay.logo_gif, screen, true, settings.logo_pan_x, settings.logo_pan_y);
 
     PathGradientBrush edge(&lens);
     edge.SetCenterPoint(PointF(x - radius * .18f, y - radius * .22f));
@@ -1295,7 +1349,7 @@ void draw_logo_lcd(Graphics &g, const Overlay &overlay) {
     g.DrawArc(&rim, screen, 193.f, 119.f);
 }
 
-void draw_lcd(Graphics &g, const Overlay &overlay) {
+void draw_lcd(Graphics &g, Overlay &overlay) {
     const auto &settings = overlay.settings;
     const RectF bezel_box =
         settings.playstation ? RectF(280, 86, 240, 135) : RectF((width - 174.f) / 2.f, 158, 174, 66);
@@ -1332,7 +1386,7 @@ void draw_lcd(Graphics &g, const Overlay &overlay) {
                               Color(255, 16, 18, 22), Color(255, 7, 8, 11));
     g.FillRectangle(&black, screen);
     if (settings.lcd_mode == 1 && overlay.lcd_gif.image) {
-        draw_gif(g, *overlay.lcd_gif.image, screen, settings.lcd_fill, settings.lcd_pan_x,
+        draw_gif(g, overlay.lcd_gif, screen, settings.lcd_fill, settings.lcd_pan_x,
                  settings.lcd_pan_y);
     } else if (settings.lcd_mode == 2 && !settings.lcd_text.empty()) {
         FontFamily family(L"Consolas");
@@ -1367,7 +1421,7 @@ void draw_lcd(Graphics &g, const Overlay &overlay) {
     g.DrawPath(&inner, &glass);
 }
 
-void render_artwork(Graphics &g, const Overlay &overlay) {
+void render_artwork(Graphics &g, Overlay &overlay) {
     const Color custom = overlay.settings.glow;
     const auto glow_color = [custom](Color standard) { return custom.GetA() ? custom : standard; };
     const bool ps = overlay.settings.playstation;
@@ -1433,7 +1487,8 @@ void render_artwork(Graphics &g, const Overlay &overlay) {
         shoulder(left, left_seam, overlay.pad.bLeftTrigger, false, true);
         shoulder(right, right_seam, overlay.pad.bRightTrigger, false, true);
     }
-    g.DrawImage(overlay.artwork.get(), Rect(20, 53, 760, 467));
+    Image *shell = overlay.scaled_artwork ? overlay.scaled_artwork.get() : overlay.artwork.get();
+    g.DrawImage(shell, Rect(20, 53, 760, 467));
     if (ps) {
         shoulder(ps_left, ps_left_seam, 0, overlay.pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER, false);
         shoulder(ps_right, ps_right_seam, 0, overlay.pad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER, false);
@@ -1792,51 +1847,55 @@ void render_artwork(Graphics &g, const Overlay &overlay) {
     stick(g, overlay, 1, ps ? at(894, 269) : at(872, 788), stick_radius(overlay.settings, 1));
 }
 
+void paint_frame(Overlay &overlay) {
+    Bitmap bitmap(width, height, width * 4, PixelFormat32bppARGB, overlay.pixels.data());
+    Graphics g(&bitmap);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    g.Clear(Color(0, 0, 0, 0));
+    if (overlay.artwork) {
+        render_artwork(g, overlay);
+    } else {
+        shell(g, overlay);
+
+        const bool ps = overlay.settings.playstation;
+        trigger(g, {218.f, 64.f}, 46.f, overlay.pad.bLeftTrigger, overlay.settings.glow);
+        trigger(g, {582.f, 64.f}, 46.f, overlay.pad.bRightTrigger, overlay.settings.glow);
+        button(g, overlay, {218.f, 102.f}, ps ? L"L1" : L"LB", XINPUT_GAMEPAD_LEFT_SHOULDER, 21.f);
+        button(g, overlay, {582.f, 102.f}, ps ? L"R1" : L"RB", XINPUT_GAMEPAD_RIGHT_SHOULDER, 21.f);
+        button(g, overlay, ps ? Point{254.f, 146.f} : Point{351.f, 184.f}, L"\u2212", XINPUT_GAMEPAD_BACK,
+               13.f);
+        button(g, overlay, ps ? Point{546.f, 146.f} : Point{449.f, 184.f}, L"+", XINPUT_GAMEPAD_START,
+               13.f);
+
+        const Point dpad = ps ? Point{207.f, 184.f} : Point{304.f, 245.f};
+        button(g, overlay, {dpad.x, dpad.y - 29}, L"\u25B2", XINPUT_GAMEPAD_DPAD_UP, 14.f);
+        button(g, overlay, {dpad.x, dpad.y + 29}, L"\u25BC", XINPUT_GAMEPAD_DPAD_DOWN, 14.f);
+        button(g, overlay, {dpad.x - 29, dpad.y}, L"\u25C0", XINPUT_GAMEPAD_DPAD_LEFT, 14.f);
+        button(g, overlay, {dpad.x + 29, dpad.y}, L"\u25B6", XINPUT_GAMEPAD_DPAD_RIGHT, 14.f);
+
+        button(g, overlay, {593.f, 152.f}, ps ? L"\u25B3" : L"Y", XINPUT_GAMEPAD_Y);
+        button(g, overlay, {626.f, 184.f}, ps ? L"\u25CB" : L"B", XINPUT_GAMEPAD_B);
+        button(g, overlay, {593.f, 216.f}, ps ? L"\u00D7" : L"A", XINPUT_GAMEPAD_A);
+        button(g, overlay, {560.f, 184.f}, ps ? L"\u25A1" : L"X", XINPUT_GAMEPAD_X);
+
+        stick(g, overlay, 0, ps ? Point{302.f, 273.f} : Point{207.f, 179.f},
+              overlay.settings.left_radius);
+        stick(g, overlay, 1, ps ? Point{498.f, 273.f} : Point{496.f, 245.f},
+              overlay.settings.right_radius);
+    }
+}
+
 void render(void *data, gs_effect_t *) {
     auto &overlay = *static_cast<Overlay *>(data);
     std::lock_guard lock(overlay.mutex);
     if (!overlay.connected && overlay.settings.hide)
         return;
-
-    {
-        Bitmap bitmap(width, height, width * 4, PixelFormat32bppARGB, overlay.pixels.data());
-        Graphics g(&bitmap);
-        g.SetSmoothingMode(SmoothingModeAntiAlias);
-        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-        g.Clear(Color(0, 0, 0, 0));
-        if (overlay.artwork) {
-            render_artwork(g, overlay);
-        } else {
-            shell(g, overlay);
-
-            const bool ps = overlay.settings.playstation;
-            trigger(g, {218.f, 64.f}, 46.f, overlay.pad.bLeftTrigger, overlay.settings.glow);
-            trigger(g, {582.f, 64.f}, 46.f, overlay.pad.bRightTrigger, overlay.settings.glow);
-            button(g, overlay, {218.f, 102.f}, ps ? L"L1" : L"LB", XINPUT_GAMEPAD_LEFT_SHOULDER, 21.f);
-            button(g, overlay, {582.f, 102.f}, ps ? L"R1" : L"RB", XINPUT_GAMEPAD_RIGHT_SHOULDER, 21.f);
-            button(g, overlay, ps ? Point{254.f, 146.f} : Point{351.f, 184.f}, L"\u2212", XINPUT_GAMEPAD_BACK,
-                   13.f);
-            button(g, overlay, ps ? Point{546.f, 146.f} : Point{449.f, 184.f}, L"+", XINPUT_GAMEPAD_START,
-                   13.f);
-
-            const Point dpad = ps ? Point{207.f, 184.f} : Point{304.f, 245.f};
-            button(g, overlay, {dpad.x, dpad.y - 29}, L"\u25B2", XINPUT_GAMEPAD_DPAD_UP, 14.f);
-            button(g, overlay, {dpad.x, dpad.y + 29}, L"\u25BC", XINPUT_GAMEPAD_DPAD_DOWN, 14.f);
-            button(g, overlay, {dpad.x - 29, dpad.y}, L"\u25C0", XINPUT_GAMEPAD_DPAD_LEFT, 14.f);
-            button(g, overlay, {dpad.x + 29, dpad.y}, L"\u25B6", XINPUT_GAMEPAD_DPAD_RIGHT, 14.f);
-
-            button(g, overlay, {593.f, 152.f}, ps ? L"\u25B3" : L"Y", XINPUT_GAMEPAD_Y);
-            button(g, overlay, {626.f, 184.f}, ps ? L"\u25CB" : L"B", XINPUT_GAMEPAD_B);
-            button(g, overlay, {593.f, 216.f}, ps ? L"\u00D7" : L"A", XINPUT_GAMEPAD_A);
-            button(g, overlay, {560.f, 184.f}, ps ? L"\u25A1" : L"X", XINPUT_GAMEPAD_X);
-
-            stick(g, overlay, 0, ps ? Point{302.f, 273.f} : Point{207.f, 179.f},
-                  overlay.settings.left_radius);
-            stick(g, overlay, 1, ps ? Point{498.f, 273.f} : Point{496.f, 245.f},
-                  overlay.settings.right_radius);
-        }
+    if (overlay.frame_dirty) {
+        paint_frame(overlay);
+        gs_texture_set_image(overlay.texture, overlay.pixels.data(), width * 4, false);
+        overlay.frame_dirty = false;
     }
-    gs_texture_set_image(overlay.texture, overlay.pixels.data(), width * 4, false);
     auto *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
     gs_effect_set_texture(gs_effect_get_param_by_name(effect, "image"), overlay.texture);
     while (gs_effect_loop(effect, "Draw"))
