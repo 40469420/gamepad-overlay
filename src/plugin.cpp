@@ -41,6 +41,34 @@ struct Sample {
     double time;
 };
 
+enum StickLayer { radar, rim_impact, compass, fiber, layer_count };
+constexpr const char *layer_keys[] = {"stick_radar", "stick_rim_impact", "stick_compass",
+                                      "stick_fiber"};
+constexpr const char *layer_labels[] = {"Radar blips", "Rim impact", "Etched compass", "Fiber optics"};
+constexpr const char *impact_prefixes[] = {"rim_left_", "rim_right_"};
+
+struct RimSettings {
+    int style{}, trigger{};
+    bool trail_color{}, speed_strength{};
+    bool scrape{}, release{}, two_tone{};
+    int segments{8};
+    Color tint{255, 255, 189, 107};
+    Color fade_tint{255, 149, 96, 255};
+    float threshold{.94f}, cooldown{.18f}, min_speed{4.f}, duration{.45f}, spread{93.f};
+    float thickness{2.8f}, halo{};
+};
+
+struct StickLayers {
+    std::array<Sample, 6> blips{};
+    size_t next_blip{};
+    double last_blip{-10}, impact_time{-10};
+    float impact_angle{};
+    float impact_strength{1.f};
+    double release_time{-10};
+    float release_angle{}, rim_angle{}, scrape_angle{};
+    bool at_rim{};
+};
+
 struct Settings {
     bool playstation{};
     bool hide{};
@@ -49,7 +77,11 @@ struct Settings {
     Color shell, accent;
     Color glow{0, 0, 0, 0};
     bool full_face_color{};
+    bool custom_face_colors{};
+    std::array<Color, 4> face_colors;
     std::array<int, 2> well_style{};
+    std::array<bool, layer_count> layers{};
+    std::array<RimSettings, 2> rim;
     bool grips{};
     Color grip_color{255, 37, 37, 40};
     bool lcd_enabled{true}, lcd_fill{};
@@ -59,6 +91,19 @@ struct Settings {
     std::wstring lcd_text, lcd_path, logo_path;
     bool logo_enabled{};
     float lcd_pan_x{}, lcd_pan_y{}, logo_pan_x{}, logo_pan_y{};
+};
+
+constexpr const char *face_color_keys[][4] = {
+    {"face_xbox_a", "face_xbox_b", "face_xbox_x", "face_xbox_y"},
+    {"face_ps_cross", "face_ps_circle", "face_ps_square", "face_ps_triangle"},
+};
+constexpr const char *face_color_labels[][4] = {
+    {"A color", "B color", "X color", "Y color"},
+    {"Cross color", "Circle color", "Square color", "Triangle color"},
+};
+constexpr long long face_color_defaults[][4] = {
+    {0x5ade66, 0x524fff, 0xffaa4b, 0x48dbff},
+    {0xffa573, 0x7368ff, 0xd787e6, 0xb5da4b},
 };
 
 struct GifPlayback {
@@ -229,15 +274,19 @@ void update_ink(InkFluid &fluid, Point input, float seconds) {
 }
 
 struct VoidAnimation {
+    static constexpr int heat_size = 24;
     std::array<VoidParticle, 64> particles{};
+    std::array<float, heat_size * heat_size> heat{};
     InkFluid ink;
     Point last{}, gel{}, gel_velocity{};
     float emission{};
+    float click_pulse{};
     unsigned emitted{};
     int style{};
 };
 
 struct Overlay {
+    std::array<StickLayers, 2> stick_layers{};
     std::array<WellMotion, 2> well_flow{};
     std::array<WaterSurface, 2> water{};
     std::array<VoidAnimation, 2> void_animation{};
@@ -252,6 +301,8 @@ struct Overlay {
     std::unique_ptr<Image> skin;
     std::unique_ptr<Image> artwork;
     std::unique_ptr<Bitmap> scaled_artwork;
+    std::unique_ptr<Bitmap> face_colors_cache;
+    Rect face_colors_bounds;
     GifPlayback lcd_gif, logo_gif;
     double lcd_started{};
     std::vector<BYTE> pixels = std::vector<BYTE>(width * height * 4);
@@ -598,10 +649,40 @@ void update(void *data, obs_data_t *values) {
     auto &overlay = *static_cast<Overlay *>(data);
     Settings settings;
     settings.playstation = obs_data_get_int(values, "layout") == 1;
+    for (size_t i = 0; i < settings.layers.size(); ++i)
+        settings.layers[i] = obs_data_get_bool(values, layer_keys[i]);
+    const bool linked_rim = obs_data_get_bool(values, "rim_linked");
+    for (size_t i = 0; i < settings.rim.size(); ++i) {
+        const std::string prefix = impact_prefixes[linked_rim ? 0 : i];
+        auto &rim = settings.rim[i];
+        const auto get = [&](const char *key, long long lo, long long hi) {
+            return std::clamp(obs_data_get_int(values, (prefix + key).c_str()), lo, hi);
+        };
+        rim.style = int(get("style", 0, 4));
+        rim.trigger = int(get("trigger", 0, 2));
+        rim.trail_color = obs_data_get_bool(values, (prefix + "trail_color").c_str());
+        rim.speed_strength = obs_data_get_bool(values, (prefix + "speed_strength").c_str());
+        rim.tint = color(get("color", 0, 0xffffff));
+        rim.scrape = obs_data_get_bool(values, (prefix + "scrape").c_str());
+        rim.release = obs_data_get_bool(values, (prefix + "release").c_str());
+        rim.two_tone = obs_data_get_bool(values, (prefix + "two_tone").c_str());
+        rim.fade_tint = color(get("fade_color", 0, 0xffffff));
+        rim.segments = get("segments", 8, 16) >= 16 ? 16 : 8;
+        rim.thickness = float(std::clamp(obs_data_get_double(values, (prefix + "core_width").c_str()), .5, 8.));
+        rim.halo = get("halo", 0, 100) / 100.f;
+        rim.threshold = get("threshold", 50, 100) / 100.f;
+        rim.cooldown = get("cooldown", 0, 1000) / 1000.f;
+        rim.min_speed = get("speed", 50, 2000) / 100.f;
+        rim.duration = get("duration", 60, 1500) / 1000.f;
+        rim.spread = float(get("spread", 5, 180));
+    }
     settings.hide = obs_data_get_bool(values, "hide");
+    const auto well_style = [](long long value) {
+        return (value >= 0 && value <= 8) || (value >= 12 && value <= 14) ? int(value) : 0;
+    };
     settings.well_style = {
-        int(std::clamp(obs_data_get_int(values, "left_void"), 0LL, 7LL)),
-        int(std::clamp(obs_data_get_int(values, "right_void"), 0LL, 7LL)),
+        well_style(obs_data_get_int(values, "left_void")),
+        well_style(obs_data_get_int(values, "right_void")),
     };
     settings.grips = obs_data_get_bool(values, "xbox_grips");
     settings.grip_color = color(obs_data_get_int(values, "grip_color"));
@@ -635,6 +716,13 @@ void update(void *data, obs_data_t *values) {
     settings.shell = color(finish == 0 ? obs_data_get_int(values, "shell") : finishes[finish]);
     settings.accent = color(obs_data_get_int(values, "accent"));
     settings.full_face_color = obs_data_get_int(values, "face_color_style") == 1;
+    settings.custom_face_colors = obs_data_get_bool(values, "custom_face_colors");
+    for (size_t i = 0; i < settings.face_colors.size(); ++i) {
+        const size_t layout = settings.playstation ? 1 : 0;
+        settings.face_colors[i] = color(settings.custom_face_colors
+                                            ? obs_data_get_int(values, face_color_keys[layout][i])
+                                            : face_color_defaults[layout][i]);
+    }
     if (obs_data_get_bool(values, "custom_glow"))
         settings.glow = color(obs_data_get_int(values, "glow_color"));
 
@@ -688,10 +776,13 @@ void update(void *data, obs_data_t *values) {
         overlay.water = {};
         overlay.well_flow = {};
         overlay.void_animation = {};
+        overlay.stick_layers = {};
         for (auto &trail : overlay.trails)
             trail.clear();
         overlay.trail_visible_until = {};
     }
+    if (settings.layers != overlay.settings.layers)
+        overlay.stick_layers = {};
     if (settings.lcd_path != overlay.settings.lcd_path)
         load_gif(overlay.lcd_gif, settings.lcd_path, overlay.time);
     if (settings.logo_path != overlay.settings.logo_path)
@@ -705,6 +796,7 @@ void update(void *data, obs_data_t *values) {
     overlay.skin = std::move(skin);
     overlay.artwork = std::move(artwork);
     overlay.scaled_artwork = std::move(scaled_artwork);
+    overlay.face_colors_cache.reset();
     overlay.frame_dirty = true;
 }
 
@@ -816,6 +908,22 @@ void update_void_animation(VoidAnimation &animation, int style, Point input, flo
     const float dt = std::clamp(seconds, 0.f, .08f);
     if (dt <= 0 || style < 4)
         return;
+    if (style == 14) {
+        constexpr int size = VoidAnimation::heat_size;
+        const float decay = std::exp(-dt * 1.15f);
+        for (auto &heat : animation.heat)
+            heat *= decay;
+        const float px = (input.x + 1) * (size - 1) / 2;
+        const float py = (input.y + 1) * (size - 1) / 2;
+        for (int y = std::max(0, int(py) - 1); y <= std::min(size - 1, int(py) + 2); ++y) {
+            for (int x = std::max(0, int(px) - 1); x <= std::min(size - 1, int(px) + 2); ++x) {
+                const float dx = x - px, dy = y - py;
+                auto &heat = animation.heat[y * size + x];
+                heat = std::min(1.f, heat + dt * 3.f * std::exp(-(dx * dx + dy * dy) * 1.35f));
+            }
+        }
+        return;
+    }
     if (style == 5) {
         const int steps = std::max(1, int(std::ceil(dt * 140)));
         const float step = dt / steps;
@@ -873,12 +981,62 @@ void update_void_animation(VoidAnimation &animation, int style, Point input, flo
     animation.last = input;
 }
 
+bool advance_stick_layers(StickLayers &layer, const Settings &settings, const RimSettings &rim,
+                          Point previous, Point input,
+                          double now, float seconds) {
+    const float travel = std::hypot(input.x, input.y);
+    if (settings.layers[radar] && now - layer.last_blip > .13 &&
+        travel > .35f && std::hypot(input.x - previous.x, input.y - previous.y) > 4.2f * seconds) {
+        layer.blips[layer.next_blip++ % layer.blips.size()] = {input, now};
+        layer.last_blip = now;
+    }
+    bool dirty = settings.layers[radar];
+    if (settings.layers[rim_impact]) {
+        const bool was_at_rim = layer.at_rim;
+        const float direction = std::atan2(input.y, input.x) * 57.2957795f;
+        if (!layer.at_rim && travel >= rim.threshold - .00001f) {
+            layer.at_rim = true;
+            const float speed = std::hypot(input.x - previous.x, input.y - previous.y) /
+                                std::max(.001f, seconds);
+            if (now - layer.impact_time >= rim.cooldown && (rim.trigger != 1 || speed >= rim.min_speed)) {
+                layer.impact_angle = direction;
+                layer.impact_time = now;
+                layer.impact_strength = rim.speed_strength ? std::clamp(.35f + speed / 12.f, .35f, 1.f) : 1.f;
+            }
+        } else if (travel < rim.threshold - .09f) {
+            layer.at_rim = false;
+        }
+        if (rim.release && was_at_rim && !layer.at_rim) {
+            layer.release_time = now;
+            layer.release_angle = layer.rim_angle;
+        }
+        const float previous_scrape = layer.scrape_angle;
+        if (rim.scrape) {
+            const float target = layer.at_rim && was_at_rim
+                ? std::clamp(std::remainder(direction - layer.rim_angle, 360.f) * .10f /
+                             std::max(.001f, seconds), -rim.spread, rim.spread)
+                : 0.f;
+            layer.scrape_angle += (target - layer.scrape_angle) * -std::expm1(-seconds * 15.f);
+            if (std::abs(layer.scrape_angle) < .5f)
+                layer.scrape_angle = 0.f;
+            dirty |= previous_scrape != layer.scrape_angle;
+        }
+        if (layer.at_rim)
+            layer.rim_angle = direction;
+        dirty |= was_at_rim != layer.at_rim || now - seconds - layer.impact_time < rim.duration;
+        dirty |= rim.release && now - seconds - layer.release_time < rim.duration;
+    }
+    return dirty;
+}
+
 void advance_overlay(Overlay &overlay, float seconds) {
     XINPUT_STATE state{};
     const int slot = overlay.settings.slot;
     const bool connected =
         slot >= 0 && slot < XUSER_MAX_COUNT && XInputGetState(DWORD(slot), &state) == ERROR_SUCCESS;
     const auto pad = connected ? state.Gamepad : XINPUT_GAMEPAD{};
+    const auto previous_pad = overlay.pad;
+    const WORD newly_pressed = pad.wButtons & ~overlay.pad.wButtons;
     overlay.frame_dirty |= connected != overlay.connected ||
                            std::memcmp(&overlay.pad, &pad, sizeof(pad)) != 0;
     overlay.connected = connected;
@@ -897,16 +1055,27 @@ void advance_overlay(Overlay &overlay, float seconds) {
         const Point input = position(overlay.pad, i);
         overlay.frame_dirty |= style != 0;
         update_void_animation(overlay.void_animation[i], connected ? style : 0, input, seconds);
+        auto &pulse = overlay.void_animation[i].click_pulse;
+        const WORD thumb = i ? XINPUT_GAMEPAD_RIGHT_THUMB : XINPUT_GAMEPAD_LEFT_THUMB;
+        pulse = (newly_pressed & thumb) ? 1.f : std::max(0.f, pulse - seconds * 4.f);
         auto &surface = overlay.water[i];
         auto &flow = overlay.well_flow[i];
         if (connected && style == 1)
             update_water(surface, input, seconds);
         else if (surface.initialized)
             surface = {};
-        if (connected && style > 1)
+        if (connected && (style > 1 || overlay.settings.layers[fiber]))
             update_well_motion(flow, input, seconds);
         else
             flow = {};
+        if (connected) {
+            overlay.frame_dirty |= advance_stick_layers(overlay.stick_layers[i], overlay.settings, overlay.settings.rim[i],
+                                                        position(previous_pad, i), input, overlay.time, seconds);
+            if (overlay.settings.layers[fiber])
+                overlay.frame_dirty |= std::hypot(flow.velocity.x, flow.velocity.y) > .01f;
+        } else {
+            overlay.stick_layers[i] = {};
+        }
         auto &trail = overlay.trails[i];
         if (!connected || overlay.settings.trail_seconds == 0) {
             trail.clear();
@@ -1205,6 +1374,99 @@ void draw_gravity(Graphics &g, const WellMotion &flow, Point center, float radiu
     }
 }
 
+void draw_extra_well(Graphics &g, int style, const WellMotion &flow,
+                     const VoidAnimation &animation, Point center, float radius) {
+    const float travel = std::min(1.f, std::hypot(flow.position.x, flow.position.y));
+    const float speed = std::min(1.f, std::hypot(flow.velocity.x, flow.velocity.y) * .32f);
+    const Point focus = plot(flow.position, center, radius - 5);
+    const float angle = std::atan2(flow.position.y, flow.position.x);
+    switch (style) {
+    case 8: { // Phosphor CRT
+        SolidBrush glass(Color(255, 2, 13, 8));
+        g.FillEllipse(&glass, center.x - radius, center.y - radius, radius * 2, radius * 2);
+        Pen scan(Color(49, 55, 169, 102), 1.f);
+        for (float y = center.y - radius; y < center.y + radius; y += 4.f)
+            g.DrawLine(&scan, center.x - radius, y, center.x + radius, y);
+        Pen reticle(Color(90, 56, 184, 104), 1.f);
+        g.DrawLine(&reticle, center.x - radius, center.y, center.x + radius, center.y);
+        g.DrawLine(&reticle, center.x, center.y - radius, center.x, center.y + radius);
+        const float pulse = animation.click_pulse;
+        if (pulse > 0) {
+            Pen flash(Color(BYTE(190 * pulse), 147, 255, 186), 2.f);
+            const float ring = 5.f + (1.f - pulse) * radius * .6f;
+            g.DrawEllipse(&flash, focus.x - ring, focus.y - ring, ring * 2, ring * 2);
+        }
+        break;
+    }
+    case 12: { // Pressure glass
+        const float pressure = std::clamp(travel + speed * .35f + animation.click_pulse * .45f, 0.f, 1.f);
+        const float dent = radius * (.21f + pressure * .13f);
+        const float ux = travel > .015f ? std::cos(angle) : 0.f;
+        const float uy = travel > .015f ? std::sin(angle) : 0.f;
+        GraphicsPath contour;
+        contour.AddEllipse(focus.x - dent, focus.y - dent, dent * 2, dent * 2);
+        PathGradientBrush cavity(&contour);
+        cavity.SetCenterPoint(PointF(focus.x + ux * dent * .22f, focus.y + uy * dent * .22f));
+        cavity.SetCenterColor(Color(255, 2, 4, 8));
+        Color edge_color(BYTE(43 + pressure * 58), 86, 119, 148);
+        INT colors = 1;
+        cavity.SetSurroundColors(&edge_color, &colors);
+        g.FillPath(&cavity, &contour);
+        if (pressure > .02f) {
+            const float degrees = angle * 180.f / 3.14159265f;
+            Pen inner_light(Color(BYTE(170 * pressure), 178, 220, 245), 1.5f);
+            g.DrawArc(&inner_light, focus.x - dent, focus.y - dent, 2 * dent, 2 * dent,
+                      degrees + 127.f, 106.f);
+            const float edge_pressure = std::clamp((travel - .53f) / .47f, 0.f, 1.f);
+            const float rim_radius = radius - 2.f;
+            Pen rim(Color(BYTE(190 * edge_pressure), 147, 203, 239), 1.6f);
+            const float spread = 20.f + edge_pressure * 48.f;
+            g.DrawArc(&rim, center.x - rim_radius, center.y - rim_radius, 2 * rim_radius, 2 * rim_radius,
+                      degrees - spread / 2.f, spread);
+        }
+        break;
+    }
+    case 13: { // Vector grid
+        Pen grid(Color(143, 63, 182, 209), 1.f);
+        for (int axis = 0; axis < 2; ++axis) {
+            for (int line = -4; line <= 4; ++line) {
+                PointF points[17];
+                for (int i = 0; i <= 16; ++i) {
+                    const float u = (i - 8) * radius / 8.f, v = line * radius / 4.f;
+                    const float x = center.x + (axis ? v : u), y = center.y + (axis ? u : v);
+                    const float dx = focus.x - x, dy = focus.y - y;
+                    const float d = std::hypot(dx, dy) / radius;
+                    const float bend = (.28f * travel + .16f * speed * std::sin(d * 15.f)) /
+                                       (1.f + 6.f * d * d);
+                    points[i] = PointF(x + dx * bend, y + dy * bend);
+                }
+                g.DrawLines(&grid, points, int(std::size(points)));
+            }
+        }
+        break;
+    }
+    case 14: { // Thermal trail
+        constexpr int size = VoidAnimation::heat_size;
+        std::array<BYTE, size * size * 4> pixels{};
+        const auto channel = [](float value) { return BYTE(255.f * std::clamp(value, 0.f, 1.f)); };
+        for (size_t i = 0; i < animation.heat.size(); ++i) {
+            const float heat = animation.heat[i];
+            pixels[i * 4] = channel(heat * 1.5f - .14f) - channel(heat * 1.5f - .50f) +
+                            channel(heat * 2.f - 1.5f);
+            pixels[i * 4 + 1] = channel(heat * 1.8f - .63f);
+            pixels[i * 4 + 2] = channel(heat * 2.3f);
+            pixels[i * 4 + 3] = 255;
+        }
+        Bitmap thermal(size, size, size * 4, PixelFormat32bppARGB, pixels.data());
+        const auto saved = g.Save();
+        g.SetInterpolationMode(InterpolationModeBilinear);
+        g.DrawImage(&thermal, RectF(center.x - radius, center.y - radius, radius * 2, radius * 2));
+        g.Restore(saved);
+        break;
+    }
+    }
+}
+
 void draw_well_effect(Graphics &g, const Overlay &overlay, size_t index, Point center, float radius) {
     const int style = overlay.settings.well_style[index];
     if (!style)
@@ -1220,7 +1482,9 @@ void draw_well_effect(Graphics &g, const Overlay &overlay, size_t index, Point c
         g.FillEllipse(&brush, p.x - size * .5f, p.y - size * .5f, size, size);
     };
 
-    if (style == 1) {
+    if (style >= 8) {
+        draw_extra_well(g, style, flow, overlay.void_animation[index], center, radius);
+    } else if (style == 1) {
         draw_water(g, overlay.water[index], center, radius);
     } else if (style == 4) {
         draw_ink(g, overlay.void_animation[index].ink, center, radius);
@@ -1267,8 +1531,176 @@ void draw_well_effect(Graphics &g, const Overlay &overlay, size_t index, Point c
     }
 }
 
+Color trail_color(const Settings &settings, size_t index) {
+    return settings.well_style[index] == 8 ? Color(255, 109, 255, 154) : settings.accent;
+}
+
+void draw_stick_layers(Graphics &g, const Overlay &overlay, size_t index, Point center, float radius) {
+    const auto &enabled = overlay.settings.layers;
+    const auto &layer = overlay.stick_layers[index];
+    const Point input = position(overlay.pad, index);
+    const float travel = std::min(1.f, std::hypot(input.x, input.y));
+    const float angle = std::atan2(input.y, input.x) * 57.2957795f;
+    const float rim = radius - 3.f;
+    const RectF rim_box(center.x - rim, center.y - rim, 2 * rim, 2 * rim);
+    constexpr float radians = .0174532925f;
+    if (enabled[fiber]) {
+        const auto &flow = overlay.well_flow[index];
+        Pen strand(Color(120, 111, 186, 229), 1.f);
+        const float shimmer = std::min(1.f, std::hypot(flow.velocity.x, flow.velocity.y) * .45f);
+        SolidBrush tip(Color(BYTE(104 + 146 * shimmer), 164, 230, 255));
+        for (int i = 0; i < 16; ++i) {
+            const float theta = i * 22.5f * radians;
+            const float x = std::cos(theta), y = std::sin(theta);
+            const PointF root(center.x + x * rim, center.y + y * rim);
+            const PointF end(center.x + (x * .70f + flow.position.x * .20f) * rim,
+                             center.y + (y * .70f + flow.position.y * .20f) * rim);
+            g.DrawBezier(&strand, root, PointF(root.X - x * rim * .15f, root.Y - y * rim * .15f),
+                         PointF(end.X - flow.velocity.x * rim * .04f, end.Y - flow.velocity.y * rim * .04f), end);
+            g.FillEllipse(&tip, end.X - 1.f, end.Y - 1.f, 2.f, 2.f);
+        }
+    }
+    if (enabled[radar]) {
+        const float sweep = float(std::fmod(overlay.time * 142.0, 360.0));
+        const float scope = radius * .82f;
+        const RectF box(center.x - scope, center.y - scope, scope * 2, scope * 2);
+        const Color tint = trail_color(overlay.settings, index);
+        const auto radar_color = [tint](BYTE alpha) {
+            return Color(alpha, tint.GetR(), tint.GetG(), tint.GetB());
+        };
+        Pen ring(radar_color(62), 1.f);
+        g.DrawEllipse(&ring, box);
+        g.DrawEllipse(&ring, center.x - scope * .5f, center.y - scope * .5f, scope, scope);
+        SolidBrush fan(radar_color(25));
+        g.FillPie(&fan, box.X, box.Y, box.Width, box.Height, sweep - 28.f, 28.f);
+        Pen scan(radar_color(184), 1.1f);
+        g.DrawLine(&scan, center.x, center.y, center.x + std::cos(sweep * radians) * scope,
+                   center.y + std::sin(sweep * radians) * scope);
+        for (const auto &blip : layer.blips) {
+            const double age = overlay.time - blip.time;
+            if (blip.time <= 0 || age >= 3.8)
+                continue;
+            const Point p = plot(blip.position, center, scope);
+            SolidBrush ping(radar_color(BYTE(240 * (1 - age / 3.8))));
+            g.FillEllipse(&ping, p.x - 2.1f, p.y - 2.1f, 4.2f, 4.2f);
+        }
+    }
+    if (enabled[compass]) {
+        Pen etch(Color(135, 188, 197, 210), 1.f);
+        for (int i = 0; i < 24; ++i) {
+            const float theta = i * 15.f * radians;
+            const float x = std::cos(theta), y = std::sin(theta);
+            const float inner = rim - (i % 6 == 0 ? 6.f : 3.f);
+            g.DrawLine(&etch, center.x + x * inner, center.y + y * inner,
+                       center.x + x * rim, center.y + y * rim);
+        }
+        if (travel > .07f) {
+            const float spread = 8.f + travel * 71.f;
+            Pen heading(Color(BYTE(75 + 173 * travel), 224, 236, 255), 1.8f);
+            g.DrawArc(&heading, rim_box, angle - spread / 2.f, spread);
+        }
+    }
+    if (enabled[rim_impact]) {
+        const auto &rim = overlay.settings.rim[index];
+        const Color tint = rim.trail_color ? overlay.settings.accent : rim.tint;
+        const auto arc = [&](const RectF &box, float start, float sweep, float opacity, float age,
+                             float scale = 1.f) {
+            const float mix = rim.two_tone ? age : 0.f;
+            const auto blend = [mix](BYTE from, BYTE to) { return BYTE(from + (to - from) * mix); };
+            const auto lit = [&](float alpha) {
+                return Color(BYTE(alpha), blend(tint.GetR(), rim.fade_tint.GetR()),
+                             blend(tint.GetG(), rim.fade_tint.GetG()), blend(tint.GetB(), rim.fade_tint.GetB()));
+            };
+            const float width = rim.thickness * scale;
+            if (rim.halo > 0.f) {
+                for (float band : {2.f, 1.f}) {
+                    Pen halo(lit(opacity * rim.halo * (band == 2.f ? .18f : .32f)),
+                             width + band * (1.f + rim.halo * 3.f));
+                    g.DrawArc(&halo, box, start, sweep);
+                }
+            }
+            Pen core(lit(opacity), width);
+            g.DrawArc(&core, box, start, sweep);
+        };
+        if (rim.style == 4) {
+            const float step = 360.f / rim.segments;
+            Pen etch(Color(72, 190, 204, 219), .8f);
+            for (int segment = 0; segment < rim.segments; ++segment)
+                g.DrawArc(&etch, rim_box, segment * step - step * .41f, step * .82f);
+        }
+        if (rim.trigger == 2 && layer.at_rim) {
+            const float span = std::clamp(rim.spread * .30f, 8.f, 58.f);
+            arc(rim_box, angle - span * .5f, span, 160.f, 0.f, .65f);
+        }
+        if (rim.scrape && layer.scrape_angle != 0.f) {
+            const float span = std::abs(layer.scrape_angle);
+            for (int section = 0; section < 5; ++section) {
+                const float age = section / 5.f;
+                const float a = layer.rim_angle - layer.scrape_angle * age;
+                const float b = a - layer.scrape_angle / 5.f;
+                arc(rim_box, std::min(a, b), span / 5.f, 195.f * (1.f - age) *
+                    std::min(1.f, span / 14.f), age, .72f);
+            }
+        }
+        const float released = float((overlay.time - layer.release_time) / rim.duration);
+        if (rim.release && released >= 0.f && released < 1.f) {
+            const float r = (radius - 3.f) * (1.f - released * .48f);
+            const RectF ripple(center.x - r, center.y - r, r * 2.f, r * 2.f);
+            const float span = std::clamp(rim.spread * (.30f + released * .40f), 8.f, 95.f);
+            arc(ripple, layer.release_angle - span * .5f, span, 155.f * (1.f - released), released, .65f);
+        }
+        const float progress = float((overlay.time - layer.impact_time) / rim.duration);
+        if (progress >= 0.f && progress < 1.f) {
+            const float direction = layer.impact_angle;
+            const float strength = layer.impact_strength;
+            const float spread = rim.spread * strength;
+            const float span = std::clamp(spread * (.15f + progress * .13f), 4.f, 48.f);
+            const float fade = (1.f - progress) * strength;
+            const auto pulse = [&](const RectF &box, float start, float sweep) {
+                arc(box, start, sweep, 249.f * fade, progress,
+                    (1.f - progress * .57f) * (.72f + .28f * strength));
+            };
+            switch (rim.style) {
+            case 1:
+                pulse(rim_box, direction - span * .5f, span);
+                break;
+            case 2: {
+                const float wave = std::min(360.f, span + 360.f * progress);
+                const float core = std::clamp(spread * .65f, 10.f, 116.f);
+                arc(rim_box, direction - wave * .5f, wave, 105.f * fade, progress, .36f);
+                for (float side : {-1.f, 1.f})
+                    pulse(rim_box, direction + side * wave * .5f - core * .5f, core);
+                break;
+            }
+            case 3:
+                for (int spark = 0; spark < 8; ++spark) {
+                    const float side = spark % 2 ? -1.f : 1.f;
+                    const float speed = .32f + .68f * speck(unsigned(spark + 1) * 743U);
+                    const float theta = direction + side * (2.f + progress * speed * spread);
+                    const float inner = radius - 3.f - progress * (4.f + 8.f * speed) - float(spark % 4);
+                    const RectF path(center.x - inner, center.y - inner, inner * 2.f, inner * 2.f);
+                    const float streak = (3.f + speed * 9.f) * (1.f - progress * .6f);
+                    pulse(path, theta + std::min(0.f, side * streak), streak);
+                }
+                break;
+            case 4: {
+                const float step = 360.f / rim.segments;
+                const float segment = std::round(direction / step) * step;
+                pulse(rim_box, segment - step * .41f, step * .82f);
+                break;
+            }
+            default:
+                for (float side : {-1.f, 1.f})
+                    pulse(rim_box, direction - span * .5f + side * progress * spread, span);
+                break;
+            }
+        }
+    }
+}
+
 void stick(Graphics &g, const Overlay &overlay, size_t index, Point center, float radius) {
-    const Color accent = overlay.settings.accent;
+    const int style = overlay.settings.well_style[index];
+    const Color accent = trail_color(overlay.settings, index);
     const bool pressed =
         (overlay.pad.wButtons & (index ? XINPUT_GAMEPAD_RIGHT_THUMB : XINPUT_GAMEPAD_LEFT_THUMB)) != 0;
     circle(g, center, radius, Color(255, 0, 0, 0),
@@ -1278,9 +1710,11 @@ void stick(Graphics &g, const Overlay &overlay, size_t index, Point center, floa
     const auto saved = g.Save();
     g.SetClip(&well, CombineModeIntersect);
     draw_well_effect(g, overlay, index, center, radius);
+    if (std::any_of(overlay.settings.layers.begin(), overlay.settings.layers.end(), [](bool enabled) { return enabled; }))
+        draw_stick_layers(g, overlay, index, center, radius);
 
     const auto &trail = overlay.trails[index];
-    for (size_t i = 1; i < trail.size(); ++i) {
+    for (size_t i = 1; style != 14 && i < trail.size(); ++i) {
         const double age = overlay.time - trail[i].time;
         if (age >= overlay.settings.trail_seconds)
             continue;
@@ -1695,9 +2129,10 @@ void render_artwork(Graphics &g, Overlay &overlay) {
           {617, 86},
           {623, 95}}},
     };
-    const auto highlight = [&](const auto &outline, WORD mask, Color tint = Color(0, 239, 247, 255)) {
+    const auto highlight = [&](const auto &outline, WORD mask, Color tint = Color(0, 239, 247, 255),
+                               Graphics *paint_colors = nullptr) {
         const bool pressed = (overlay.pad.wButtons & mask) != 0;
-        if (!pressed && !tint.GetA())
+        if (!paint_colors && !pressed)
             return;
         std::array<PointF, 16> points;
         for (size_t i = 0; i < points.size(); ++i) {
@@ -1706,10 +2141,10 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         }
         GraphicsPath shape;
         shape.AddClosedCurve(points.data(), int(points.size()), .2f);
-        const bool matte_xbox = !ps && tint.GetA() && !overlay.settings.full_face_color;
+        const bool matte_xbox = paint_colors && !ps && tint.GetA() && !overlay.settings.full_face_color;
         if (matte_xbox) {
             SolidBrush cap(Color(255, 30, 29, 31));
-            g.FillPath(&cap, &shape);
+            paint_colors->FillPath(&cap, &shape);
         }
         if (matte_xbox && mask == XINPUT_GAMEPAD_Y) {
             const Point legend[] = {{585, 90},  {591, 90},  {598, 103}, {605, 90}, {611, 90},
@@ -1719,9 +2154,9 @@ void render_artwork(Graphics &g, Overlay &overlay) {
                 const Point p = at(legend[i].x + 368, legend[i].y + 512);
                 glyph[i] = PointF(p.x, p.y);
             }
-            SolidBrush yellow(Color(207, 183, 80));
-            g.FillPolygon(&yellow, glyph.data(), int(glyph.size()));
-        } else if (tint.GetA()) {
+            SolidBrush legend_color(overlay.settings.custom_face_colors ? tint : Color(207, 183, 80));
+            paint_colors->FillPolygon(&legend_color, glyph.data(), int(glyph.size()));
+        } else if (paint_colors && tint.GetA()) {
             const float r = tint.GetR() / 255.f;
             const float green = tint.GetG() / 255.f;
             const float b = tint.GetB() / 255.f;
@@ -1733,30 +2168,32 @@ void render_artwork(Graphics &g, Overlay &overlay) {
                 {0, 0, 0, 0, 1},
             }};
             // Select the bright painted glyph and preserve the dark cap underneath.
+            const bool soften = matte_xbox && !overlay.settings.custom_face_colors;
             ColorMatrix symbol = {{
                 {0, 0, 0, .21f * 5.f, 0},
                 {0, 0, 0, .72f * 5.f, 0},
                 {0, 0, 0, .07f * 5.f, 0},
                 {0, 0, 0, 0, 0},
-                {matte_xbox ? .12f + .69f * r : r, matte_xbox ? .12f + .69f * green : green,
-                 matte_xbox ? .12f + .69f * b : b, -1.1f, 1},
+                {soften ? .12f + .69f * r : r, soften ? .12f + .69f * green : green,
+                 soften ? .12f + .69f * b : b, -1.1f, 1},
             }};
             ImageAttributes tinted;
             tinted.SetColorMatrix(overlay.settings.full_face_color ? &matrix : &symbol);
-            const GraphicsState saved = g.Save();
-            g.SetClip(&shape, CombineModeIntersect);
+            const GraphicsState saved = paint_colors->Save();
+            paint_colors->SetClip(&shape, CombineModeIntersect);
             if (matte_xbox) {
                 RectF legend;
                 shape.GetBounds(&legend);
                 legend.Inflate(-9, -8);
                 GraphicsPath glyph_area;
                 glyph_area.AddEllipse(legend);
-                g.SetClip(&glyph_area, CombineModeIntersect);
+                paint_colors->SetClip(&glyph_area, CombineModeIntersect);
             }
-            g.DrawImage(overlay.artwork.get(), Rect(20, 53, 760, 467), 0, 0, 800, 512, UnitPixel, &tinted);
-            g.Restore(saved);
+            paint_colors->DrawImage(overlay.artwork.get(), Rect(20, 53, 760, 467), 0, 0, 800, 512,
+                                    UnitPixel, &tinted);
+            paint_colors->Restore(saved);
         }
-        if (pressed) {
+        if (!paint_colors && pressed) {
             const Color pressed_color = glow_color(tint);
             SolidBrush glow(Color(158, pressed_color.GetR(), pressed_color.GetG(), pressed_color.GetB()));
             if (tint.GetA() && !overlay.settings.full_face_color) {
@@ -1768,12 +2205,41 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         }
     };
     const WORD face_inputs[] = {XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y};
-    const Color xbox_colors[] = {Color(102, 222, 90), Color(255, 79, 82), Color(75, 170, 255),
-                                 Color(255, 219, 72)};
-    const Color ps_colors[] = {Color(115, 165, 255), Color(255, 104, 115), Color(230, 135, 215),
-                               Color(75, 218, 181)};
+    const auto &face_outlines = ps ? ps_buttons : xbox_buttons;
+    if (!overlay.face_colors_cache) {
+        float left = width, top = height, right = 0, bottom = 0;
+        for (const auto &outline : face_outlines) {
+            for (const auto &point : outline) {
+                const auto p = at(point.x + 368, point.y + (ps ? 0 : 512));
+                left = std::min(left, p.x);
+                top = std::min(top, p.y);
+                right = std::max(right, p.x);
+                bottom = std::max(bottom, p.y);
+            }
+        }
+        constexpr int padding = 4;
+        const int x = int(std::floor(left)) - padding, y = int(std::floor(top)) - padding;
+        const Rect bounds(x, y, int(std::ceil(right)) - x + padding, int(std::ceil(bottom)) - y + padding);
+        auto cache = std::make_unique<Bitmap>(bounds.Width, bounds.Height, PixelFormat32bppPARGB);
+        if (cache->GetLastStatus() == Ok) {
+            Graphics painter(cache.get());
+            painter.Clear(Color(0, 0, 0, 0));
+            painter.SetSmoothingMode(g.GetSmoothingMode());
+            painter.SetInterpolationMode(g.GetInterpolationMode());
+            painter.TranslateTransform(float(-x), float(-y));
+            for (size_t i = 0; i < std::size(face_inputs); ++i)
+                highlight(face_outlines[i], face_inputs[i], overlay.settings.face_colors[i], &painter);
+            overlay.face_colors_bounds = bounds;
+            overlay.face_colors_cache = std::move(cache);
+        } else {
+            for (size_t i = 0; i < std::size(face_inputs); ++i)
+                highlight(face_outlines[i], face_inputs[i], overlay.settings.face_colors[i], &g);
+        }
+    }
+    if (overlay.face_colors_cache)
+        g.DrawImage(overlay.face_colors_cache.get(), overlay.face_colors_bounds);
     for (size_t i = 0; i < std::size(face_inputs); ++i)
-        highlight(ps ? ps_buttons[i] : xbox_buttons[i], face_inputs[i], ps ? ps_colors[i] : xbox_colors[i]);
+        highlight(face_outlines[i], face_inputs[i], overlay.settings.face_colors[i]);
     // Trace the four directional faces of the Xbox dish in artwork coordinates.
     const auto xbox_direction = [&](WORD mask, int turns) {
         if (!(overlay.pad.wButtons & mask))
@@ -1987,6 +2453,22 @@ void render(void *data, gs_effect_t *) {
 }
 
 void defaults(obs_data_t *values) {
+    for (size_t layout = 0; layout < std::size(face_color_keys); ++layout)
+        for (size_t i = 0; i < std::size(face_color_keys[layout]); ++i)
+            obs_data_set_default_int(values, face_color_keys[layout][i], face_color_defaults[layout][i]);
+    obs_data_set_default_bool(values, layer_keys[rim_impact], true);
+    obs_data_set_default_bool(values, "rim_linked", true);
+    for (const std::string prefix : impact_prefixes) {
+        obs_data_set_default_int(values, (prefix + "color").c_str(), 0x6bbdff);
+        obs_data_set_default_int(values, (prefix + "threshold").c_str(), 94);
+        obs_data_set_default_int(values, (prefix + "cooldown").c_str(), 180);
+        obs_data_set_default_int(values, (prefix + "speed").c_str(), 400);
+        obs_data_set_default_int(values, (prefix + "duration").c_str(), 450);
+        obs_data_set_default_int(values, (prefix + "spread").c_str(), 93);
+        obs_data_set_default_int(values, (prefix + "fade_color").c_str(), 0xff6095);
+        obs_data_set_default_int(values, (prefix + "segments").c_str(), 8);
+        obs_data_set_default_double(values, (prefix + "core_width").c_str(), 2.8);
+    }
     obs_data_set_default_int(values, "layout", 1);
     obs_data_set_default_bool(values, "xbox_grips", true);
     obs_data_set_default_int(values, "grip_color", 0x282525);
@@ -2016,6 +2498,29 @@ bool update_property_visibility(obs_properties_t *props, obs_property_t *, obs_d
     const bool lcd = obs_data_get_bool(values, "lcd_enabled");
     const auto mode = obs_data_get_int(values, "lcd_mode");
     const bool xbox = obs_data_get_int(values, "layout") == 0;
+    const bool custom_faces = obs_data_get_bool(values, "custom_face_colors");
+    for (const auto *key : face_color_keys[0])
+        show("appearance", key, custom_faces && xbox);
+    for (const auto *key : face_color_keys[1])
+        show("appearance", key, custom_faces && !xbox);
+    auto *impact = obs_properties_get(props, layer_keys[rim_impact]);
+    if (impact) {
+        auto *options = obs_property_group_content(impact);
+        const bool linked = obs_data_get_bool(values, "rim_linked");
+        obs_property_set_visible(obs_properties_get(options, "rim_right"), !linked);
+        obs_property_set_description(obs_properties_get(options, "rim_left"), linked ? "Both sticks" : "Left stick");
+        for (const std::string prefix : impact_prefixes) {
+            auto *fields = obs_property_group_content(obs_properties_get(options, prefix.substr(0, prefix.size() - 1).c_str()));
+            obs_property_set_visible(obs_properties_get(fields, (prefix + "speed").c_str()),
+                                     obs_data_get_int(values, (prefix + "trigger").c_str()) == 1);
+            obs_property_set_visible(obs_properties_get(fields, (prefix + "color").c_str()),
+                                     !obs_data_get_bool(values, (prefix + "trail_color").c_str()));
+            obs_property_set_visible(obs_properties_get(fields, (prefix + "fade_color").c_str()),
+                                     obs_data_get_bool(values, (prefix + "two_tone").c_str()));
+            obs_property_set_visible(obs_properties_get(fields, (prefix + "segments").c_str()),
+                                     obs_data_get_int(values, (prefix + "style").c_str()) == 4);
+        }
+    }
     show("appearance", "xbox_grips", xbox);
     show("appearance", "grip_color", xbox && obs_data_get_bool(values, "xbox_grips"));
     show("appearance", "shell", obs_data_get_int(values, "finish") == 0);
@@ -2067,6 +2572,10 @@ obs_properties_t *properties(void *) {
         obs_property_list_add_int(style, "Jelly", 5);
         obs_property_list_add_int(style, "Embers", 6);
         obs_property_list_add_int(style, "Gravity Well", 7);
+        obs_property_list_add_int(style, "Phosphor CRT", 8);
+        obs_property_list_add_int(style, "Pressure Glass", 12);
+        obs_property_list_add_int(style, "Vector Grid", 13);
+        obs_property_list_add_int(style, "Thermal Trail", 14);
     }
     obs_properties_add_int_slider(sticks, "trail", "Trail duration (ms)", 0, 1500, 10);
     auto *finish = obs_properties_add_list(appearance, "finish", "Matte finish", OBS_COMBO_TYPE_LIST,
@@ -2080,10 +2589,18 @@ obs_properties_t *properties(void *) {
     obs_property_list_add_int(finish, "Matte Purple", 6);
     obs_properties_add_color(appearance, "shell", "Custom matte color");
     obs_properties_add_color(sticks, "accent", "Stick trail color");
+    for (size_t i = 0; i < layer_count; ++i) {
+        if (i != rim_impact)
+            obs_properties_add_bool(sticks, layer_keys[i], layer_labels[i]);
+    }
     auto *face_style = obs_properties_add_list(appearance, "face_color_style", "Face button colors",
                                                OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(face_style, "Colored symbols", 0);
     obs_property_list_add_int(face_style, "Full button color", 1);
+    obs_properties_add_bool(appearance, "custom_face_colors", "Use custom face button colors");
+    for (size_t layout = 0; layout < std::size(face_color_keys); ++layout)
+        for (size_t i = 0; i < std::size(face_color_keys[layout]); ++i)
+            obs_properties_add_color(appearance, face_color_keys[layout][i], face_color_labels[layout][i]);
     obs_properties_add_bool(appearance, "custom_glow", "Use custom input glow");
     obs_properties_add_color(appearance, "glow_color", "Input glow color");
     obs_properties_add_path(appearance, "skin", "Shell skin (800 x 520 transparent PNG)", OBS_PATH_FILE,
@@ -2116,6 +2633,50 @@ obs_properties_t *properties(void *) {
     obs_properties_add_group(props, "controller", "Controller", OBS_GROUP_NORMAL, controller);
     obs_properties_add_group(props, "appearance", "Appearance", OBS_GROUP_NORMAL, appearance);
     obs_properties_add_group(props, "sticks", "Stick wells and trails", OBS_GROUP_NORMAL, sticks);
+    auto *impact_options = obs_properties_create();
+    auto *link_rim = obs_properties_add_bool(impact_options, "rim_linked", "Link left and right sticks");
+    obs_property_set_modified_callback(link_rim, update_property_visibility);
+    for (size_t i = 0; i < std::size(impact_prefixes); ++i) {
+        const std::string prefix = impact_prefixes[i];
+        auto *stick_rim = obs_properties_create();
+        auto *style = obs_properties_add_list(stick_rim, (prefix + "style").c_str(), "Impact style",
+                                             OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+        obs_property_list_add_int(style, "Twin Pulse", 0);
+        obs_property_list_add_int(style, "Contact Flash", 1);
+        obs_property_list_add_int(style, "Shock Ring", 2);
+        obs_property_list_add_int(style, "Sparks", 3);
+        obs_property_list_add_int(style, "Segmented Rim", 4);
+        obs_property_set_modified_callback(style, update_property_visibility);
+        auto *segments = obs_properties_add_list(stick_rim, (prefix + "segments").c_str(), "Segment count",
+                                                 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+        obs_property_list_add_int(segments, "8", 8);
+        obs_property_list_add_int(segments, "16", 16);
+        auto *trigger = obs_properties_add_list(stick_rim, (prefix + "trigger").c_str(), "Trigger mode",
+                                               OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+        obs_property_list_add_int(trigger, "Edge Entry", 0);
+        obs_property_list_add_int(trigger, "Hard Flick Only", 1);
+        obs_property_list_add_int(trigger, "Edge Hold", 2);
+        obs_property_set_modified_callback(trigger, update_property_visibility);
+        obs_properties_add_int_slider(stick_rim, (prefix + "threshold").c_str(), "Stick travel threshold (%)", 50, 100, 1);
+        obs_properties_add_int_slider(stick_rim, (prefix + "speed").c_str(), "Minimum flick speed (% travel/sec)", 50, 2000, 10);
+        obs_properties_add_int_slider(stick_rim, (prefix + "cooldown").c_str(), "Cooldown (ms)", 0, 1000, 10);
+        auto *trail_color = obs_properties_add_bool(stick_rim, (prefix + "trail_color").c_str(), "Match stick trail color");
+        obs_property_set_modified_callback(trail_color, update_property_visibility);
+        obs_properties_add_color(stick_rim, (prefix + "color").c_str(), "Impact color");
+        auto *two_tone = obs_properties_add_bool(stick_rim, (prefix + "two_tone").c_str(), "Fade to a second color");
+        obs_property_set_modified_callback(two_tone, update_property_visibility);
+        obs_properties_add_color(stick_rim, (prefix + "fade_color").c_str(), "Fade color");
+        obs_properties_add_bool(stick_rim, (prefix + "speed_strength").c_str(), "Scale brightness and spread with flick speed");
+        obs_properties_add_int_slider(stick_rim, (prefix + "duration").c_str(), "Duration (ms)", 60, 1500, 10);
+        obs_properties_add_int_slider(stick_rim, (prefix + "spread").c_str(), "Spread (degrees)", 5, 180, 1);
+        obs_properties_add_float_slider(stick_rim, (prefix + "core_width").c_str(), "Core thickness (px)", .5, 8., .1);
+        obs_properties_add_int_slider(stick_rim, (prefix + "halo").c_str(), "Halo glow (%)", 0, 100, 1);
+        obs_properties_add_bool(stick_rim, (prefix + "scrape").c_str(), "Rim Scrape");
+        obs_properties_add_bool(stick_rim, (prefix + "release").c_str(), "Release Pulse");
+        obs_properties_add_group(impact_options, i ? "rim_right" : "rim_left",
+                                 i ? "Right stick" : "Both sticks", OBS_GROUP_NORMAL, stick_rim);
+    }
+    obs_properties_add_group(props, layer_keys[rim_impact], "Rim Impact", OBS_GROUP_CHECKABLE, impact_options);
     obs_properties_add_group(props, "display", "LCD display", OBS_GROUP_NORMAL, display);
     obs_property_set_modified_callback(layout, update_property_visibility);
     if (has_overlay_update())
@@ -2124,7 +2685,7 @@ obs_properties_t *properties(void *) {
                                       open_overlay_release();
                                       return false;
                                   });
-    for (const char *field : {"xbox_grips", "finish", "custom_glow"})
+    for (const char *field : {"xbox_grips", "finish", "custom_glow", "custom_face_colors"})
         obs_property_set_modified_callback(obs_properties_get(appearance, field), update_property_visibility);
     for (const char *field : {"lcd_enabled", "lcd_mode", "logo_lcd"})
         obs_property_set_modified_callback(obs_properties_get(display, field), update_property_visibility);
