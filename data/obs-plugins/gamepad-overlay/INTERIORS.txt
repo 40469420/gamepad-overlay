@@ -1,0 +1,4 @@
+Gamepad Overlay - Translucent shell artwork
+The Clear, Smoked and Frosted translucent interiors use custom AI-generated
+illustrations adapted to the overlay. Component layouts are illustrative.
+The four interior PNGs in this build contain no iFixit photographs.

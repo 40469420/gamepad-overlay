@@ -10,6 +10,16 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     /reference:System.Windows.Forms.dll `
     "/resource:$stagePath\data\obs-plugins\gamepad-overlay\xbox.png,xbox.png" `
     "/resource:$stagePath\data\obs-plugins\gamepad-overlay\dualshock4.png,dualshock4.png" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\xbox-inside.png,xbox-inside.png" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\ps-inside.png,ps-inside.png" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\xbox-frost.png,xbox-frost.png" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\ps-frost.png,ps-frost.png" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\lcd-obs.png,lcd-obs.png" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\lcd-xbox.png,lcd-xbox.png" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\lcd-ps.png,lcd-ps.png" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\LCD-ART.txt,LCD-ART.txt" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\INTERIORS.txt,INTERIORS.txt" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\bad-apple.gif,bad-apple.gif" `
     "/resource:$stagePath\obs-plugins\64bit\gamepad-overlay.dll,gamepad-overlay.dll" `
     (Join-Path $PSScriptRoot 'Setup.cs')
 if ($LASTEXITCODE) { throw 'Installer compilation failed.' }

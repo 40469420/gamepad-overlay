@@ -5,14 +5,26 @@ using System.Reflection;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyProduct("Gamepad Overlay")]
 internal static class Setup
 {
     private static readonly string[] Files = {
         @"data\obs-plugins\gamepad-overlay\xbox.png",
         @"data\obs-plugins\gamepad-overlay\dualshock4.png",
+        @"data\obs-plugins\gamepad-overlay\xbox-inside.png",
+        @"data\obs-plugins\gamepad-overlay\ps-inside.png",
+        @"data\obs-plugins\gamepad-overlay\xbox-frost.png",
+        @"data\obs-plugins\gamepad-overlay\ps-frost.png",
+        @"data\obs-plugins\gamepad-overlay\lcd-obs.png",
+        @"data\obs-plugins\gamepad-overlay\lcd-xbox.png",
+        @"data\obs-plugins\gamepad-overlay\lcd-ps.png",
+        @"data\obs-plugins\gamepad-overlay\LCD-ART.txt",
+        @"data\obs-plugins\gamepad-overlay\INTERIORS.txt",
+        @"data\obs-plugins\gamepad-overlay\bad-apple.gif",
         @"obs-plugins\64bit\gamepad-overlay.dll"
     };
-    private static readonly string[] Resources = { "xbox.png", "dualshock4.png", "gamepad-overlay.dll" };
+    private static readonly string[] Resources = { "xbox.png", "dualshock4.png", "xbox-inside.png", "ps-inside.png", "xbox-frost.png", "ps-frost.png", "lcd-obs.png", "lcd-xbox.png", "lcd-ps.png", "LCD-ART.txt", "INTERIORS.txt", "bad-apple.gif", "gamepad-overlay.dll" };
 
     private const string ObsExecutable = @"bin\64bit\obs64.exe";
 

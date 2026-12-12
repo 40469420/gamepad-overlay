@@ -1,0 +1,5 @@
+LCD artwork sources
+Xbox - https://cms-assets.xboxservices.com/assets/bf/a7/bfa78b03-47f1-4113-94a0-0094e615a81a.svg?n=Favicon.svg
+PlayStation - https://www.playstation.com/favicon.svg (white variant)
+OBS Studio - https://obsproject.com/assets/images/new_icon_small-r.png
+Trademarks belong to their respective owners.
