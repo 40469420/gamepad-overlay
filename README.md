@@ -4,7 +4,7 @@ Show stick movement, trigger pulls and button presses directly in OBS Studio. Pi
 
 **[Download for Windows x64](https://github.com/40469420/gamepad-overlay/releases/download/v1.0.0/gamepad-overlay-v1.0.0-setup.exe)** · [Manual ZIP](https://github.com/40469420/gamepad-overlay/releases/download/v1.0.0/gamepad-overlay-v1.0.0-windows-x64.zip) · [Release notes](https://github.com/40469420/gamepad-overlay/releases/tag/v1.0.0)
 
-| Xbox · Cyberpunk | PlayStation · Sakura |
+| Xbox · Satin White | PlayStation · Sakura |
 |:---:|:---:|
 |  | ![Pink PlayStation shell with moving koi and illuminated buttons](docs/sakura.gif) |
 
