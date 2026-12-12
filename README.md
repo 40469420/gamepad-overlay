@@ -6,7 +6,7 @@ Show stick movement, trigger pulls and button presses directly in OBS Studio. Pi
 
 | Xbox · Cyberpunk | PlayStation · Sakura |
 |:---:|:---:|
-| ![Translucent Xbox shell with plasma wells and reactive buttons](docs/neon.gif) | ![Pink PlayStation shell with moving koi and illuminated buttons](docs/sakura.gif) |
+|  | ![Pink PlayStation shell with moving koi and illuminated buttons](docs/sakura.gif) |
 
 Both previews use the plugin renderer with simulated input. The LCD shows scrolling text.
 
