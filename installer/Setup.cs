@@ -5,7 +5,8 @@ using System.Reflection;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyInformationalVersion("1.5.0-alpha")]
 [assembly: AssemblyProduct("Gamepad Overlay")]
 internal static class Setup
 {
@@ -20,11 +21,12 @@ internal static class Setup
         @"data\obs-plugins\gamepad-overlay\lcd-xbox.png",
         @"data\obs-plugins\gamepad-overlay\lcd-ps.png",
         @"data\obs-plugins\gamepad-overlay\LCD-ART.txt",
+        @"data\obs-plugins\gamepad-overlay\SDL-LICENSE.txt",
         @"data\obs-plugins\gamepad-overlay\INTERIORS.txt",
         @"data\obs-plugins\gamepad-overlay\bad-apple.gif",
         @"obs-plugins\64bit\gamepad-overlay.dll"
     };
-    private static readonly string[] Resources = { "xbox.png", "dualshock4.png", "xbox-inside.png", "ps-inside.png", "xbox-frost.png", "ps-frost.png", "lcd-obs.png", "lcd-xbox.png", "lcd-ps.png", "LCD-ART.txt", "INTERIORS.txt", "bad-apple.gif", "gamepad-overlay.dll" };
+    private static readonly string[] Resources = { "xbox.png", "dualshock4.png", "xbox-inside.png", "ps-inside.png", "xbox-frost.png", "ps-frost.png", "lcd-obs.png", "lcd-xbox.png", "lcd-ps.png", "LCD-ART.txt", "SDL-LICENSE.txt", "INTERIORS.txt", "bad-apple.gif", "gamepad-overlay.dll" };
 
     private const string ObsExecutable = @"bin\64bit\obs64.exe";
 
@@ -90,7 +92,22 @@ internal static class Setup
                     }
                 }
             }
-            Install(Path.GetFullPath(folder));
+            folder = Path.GetFullPath(folder);
+            if (!quiet && File.Exists(Path.Combine(folder, Files[Files.Length - 1])))
+            {
+                DialogResult action = MessageBox.Show("Gamepad Overlay is already installed.\n\nYes: Update or repair\nNo: Uninstall\nCancel: Leave unchanged", "Gamepad Overlay Setup", MessageBoxButtons.YesNoCancel);
+                if (action == DialogResult.Cancel) return 0;
+                if (action == DialogResult.No)
+                {
+                    if (MessageBox.Show("Remove Gamepad Overlay from " + folder + "?\nOBS scenes and settings will be kept.", "Uninstall Gamepad Overlay", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.OK)
+                    {
+                        Install(folder, true);
+                        MessageBox.Show("Gamepad Overlay removed. Modified media files were kept.", "Gamepad Overlay Setup");
+                    }
+                    return 0;
+                }
+            }
+            Install(folder, false);
             if (!quiet)
                 MessageBox.Show("Installed. Add Gamepad Overlay in OBS Sources.", "Gamepad Overlay Setup",
                                 MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -104,13 +121,36 @@ internal static class Setup
         }
     }
 
-    private static void Install(string root)
+    private static void CheckRequirements(string root)
+    {
+        string lib = Path.Combine(root, @"bin\64bit\obs.dll");
+        if (!File.Exists(lib)) throw new InvalidOperationException("Missing obs.dll. Repair OBS Studio or choose another folder.");
+        FileVersionInfo version = FileVersionInfo.GetVersionInfo(lib);
+        if (version.FileMajorPart < 31 || (version.FileMajorPart == 31 && version.FileMinorPart < 1))
+            throw new InvalidOperationException("OBS Studio " + version.FileVersion + " detected. Update to OBS 31.1.2 or later.");
+        if (version.FileMajorPart == 31 && version.FileMinorPart == 1 && version.FileBuildPart < 2)
+            throw new InvalidOperationException("Update OBS Studio to 31.1.2 or later.");
+        foreach (string name in new[] { "XInput1_4.dll", "winhttp.dll", "gdiplus.dll" })
+            if (!File.Exists(Path.Combine(Environment.SystemDirectory,name)))
+                throw new InvalidOperationException("Required Windows component missing: " + name + ". Repair Windows before installing.");
+    }
+
+    private static bool MatchesResource(string path, int index)
+    {
+        using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream(Resources[index]))
+        using (var current = File.OpenRead(path))
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+            return input.Length == current.Length && Convert.ToBase64String(sha.ComputeHash(input)) == Convert.ToBase64String(sha.ComputeHash(current));
+    }
+
+    private static void Install(string root, bool remove)
     {
         if (!IsObsFolder(root))
             throw new InvalidOperationException("Select a Windows x64 OBS Studio installation folder.");
         if (Process.GetProcessesByName("obs64").Length != 0)
             throw new InvalidOperationException("Close OBS Studio before installing Gamepad Overlay.");
 
+        if (!remove) CheckRequirements(root);
         string backup = Path.Combine(Path.GetTempPath(), "gamepad-overlay-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(backup);
         string legacy = Path.Combine(root, @"obs-plugins\64bit\stick-trails.dll");
@@ -123,6 +163,16 @@ internal static class Setup
             {
                 string destination = Path.Combine(root, Files[i]);
                 string snapshot = Path.Combine(backup, i.ToString());
+                if (remove)
+                {
+                    if (File.Exists(destination) && (i == Files.Length - 1 || MatchesResource(destination, i)))
+                    {
+                        File.Copy(destination, snapshot);
+                        File.Delete(destination);
+                    }
+                    touched = i + 1;
+                    continue;
+                }
                 Directory.CreateDirectory(Path.GetDirectoryName(destination));
                 if (File.Exists(destination))
                     File.Copy(destination, snapshot);
@@ -143,7 +193,7 @@ internal static class Setup
                     File.Delete(pending);
                 }
             }
-            if (File.Exists(legacy))
+            if (!remove && File.Exists(legacy))
             {
                 if (File.Exists(legacyBackup))
                     legacyBackup = legacy + "." + Guid.NewGuid().ToString("N") + ".bak";
@@ -161,7 +211,7 @@ internal static class Setup
                 string snapshot = Path.Combine(backup, i.ToString());
                 if (File.Exists(snapshot))
                     File.Copy(snapshot, destination, true);
-                else
+                else if (!remove)
                     File.Delete(destination);
             }
             throw;

@@ -2,7 +2,10 @@
 #include <graphics/graphics.h>
 #include <util/base.h>
 #include "update-check.hpp"
+#include "twitch.hpp"
+#include <ctime>
 
+#include <graphics/vec4.h>
 #include <windows.h>
 #include <objidl.h>
 #include <shlwapi.h>
@@ -30,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "controller-input.hpp"
 OBS_DECLARE_MODULE()
 
 namespace {
@@ -97,7 +101,16 @@ constexpr bool gif_mode(long long mode) { return mode==1 || mode==6; }
 #include "lcd-settings.inl"
 #include "well-options.inl"
 #include "button-fx.inl"
+constexpr bool resinMaterial(long long id) { return id>=5 && id<=7; }
+#include "stream-options.inl"
+#include "studio-options.inl"
 struct Settings {
+    StudioSettings studio;
+    StreamOptions stream;
+    int padStyle{},capFinish{},lettering{},angle{},relief{100};
+    bool reflections{},partTint{};
+    Color bumper,triggerColor,direction,stickTrim,menu;
+    float lx{1},ly{1};
     std::array<FxConfig,18> fx{};
     bool hasFx{};
     LcdOptions panel;
@@ -166,7 +179,9 @@ constexpr long long face_color_defaults[][4] = {
     {0xffa573, 0x7368ff, 0xd787e6, 0xb5da4b},
 };
 
+#include "gif-decoder.inl"
 struct GifPlayback {
+    std::unique_ptr<GifDecoder> decoder;
     std::unique_ptr<Image> image;
     std::unique_ptr<Bitmap> scaled_frame;
     std::vector<double> frame_ends;
@@ -350,7 +365,9 @@ struct VoidAnimation {
 
 struct ShellFX {
     struct Pixel { int offset; BYTE strength, shade; };
-    std::vector<Pixel> print, edge, leds;
+    std::vector<Pixel> print, edge, leds, audience;
+    // Quantized light-space stripes, built once per shell.
+    std::vector<std::vector<Pixel>> stripes;
     float pulse{};
     std::array<std::vector<Pixel>, 4> light;
     std::array<float, 4> energy{};
@@ -465,7 +482,24 @@ struct Sprite {
         g.DrawImage(bitmap.get(),box);
     }
 };
+float shell_coverage(bool,int,int,float);
+#include "studio-renderer.inl"
 struct Overlay {
+    StudioRenderer gpu;
+    bool useStudio{};
+    std::atomic<bool> studioRequested{},studioReady{};
+    std::shared_ptr<StudioModel> studioModel;
+    std::shared_ptr<StudioSky> studioSky;
+    std::string bakedConfig;
+    StudioFrame completedStudio,visibleStudio;
+    StreamView stream;
+    bool watching{};
+    std::mutex configLock;
+    std::unique_ptr<obs_data_t,decltype(&obs_data_release)> inputConfig{nullptr,obs_data_release};
+    std::atomic<unsigned> inputRevision{};
+    unsigned activeDevice=0;
+    int fallbackSlot=-1;
+    double probeDue=0;
     // Only the single-owner customizer preview can reuse a baked shell across edits.
     bool previewOnly{};
     bool forceFrame{true};
@@ -517,6 +551,7 @@ struct Overlay {
     double time{};
     std::array<double, 2> trail_visible_until{};
     std::array<std::deque<Sample>, 2> trails;
+    pads110::Clock::time_point lastMotion{};
     std::unique_ptr<Image> skin;
     std::unique_ptr<Image> artwork;
     std::unique_ptr<Bitmap> scaled_artwork;
@@ -529,7 +564,6 @@ struct Overlay {
     std::vector<BYTE> completed_pixels, upload_pixels;
     std::mutex completed_mutex;
     bool completed_frame{}, hide_completed{}, hide_texture{}, texture_ready{};
-    std::atomic<bool> paint_requested{true};
     std::mutex work_mutex;
     std::condition_variable work_ready;
     float pending_seconds{};
@@ -577,7 +611,8 @@ float shell_coverage(bool ps, int x, int y, float tone = -1.f) {
         return std::max(geometry, lit_shell * away_from_legend);
     };
     if (ps) {
-        return std::min({outside(167, 115, 30, 0), outside(167, 198, 30, 0), outside(123, 156, 29, 0),
+        return std::min({outside(400,266,26,23),outside(248,78,16,11),outside(552,78,16,11),
+                         outside(167, 115, 30, 0), outside(167, 198, 30, 0), outside(123, 156, 29, 0),
                          outside(210, 156, 29, 0), outside(635, 97, 30, 18), outside(693, 154, 30, 19),
                          outside(579, 154, 30, 19), outside(635, 210, 30, 18)});
     }
@@ -613,7 +648,7 @@ void emboss_shell(Bitmap &art, const Settings &settings) {
         // The PlayStation button islands already exist in the photograph. Keep their
         // relief as the baseline and add only the new transition from the wells.
         const float islands = merge(face, pad);
-        return ps ? merge(sticks, islands) - islands : merge(sticks, merge(face * .24f, pad * .62f));
+        return ps ? merge(sticks, islands) - islands + islands*(settings.relief-100)*.003f : merge(sticks, merge(face * .24f, pad * .62f));
     };
 
     // Snapshot the finished shell so filling a fixed collar never reads a modified pixel.
@@ -639,7 +674,7 @@ void emboss_shell(Bitmap &art, const Settings &settings) {
             const Point center = dl < dr ? left : right;
             const float d = std::min(dl, dr);
             const float cleanup = ps ? 79.f : 69.f;
-            if (settings.material < 5 && near_well && d < cleanup) {
+            if (!resinMaterial(settings.material) && near_well && d < cleanup) {
                 const float sample_radius = cleanup + 3;
                 const float inv = 1.f / d;
                 const float ux = (x - center.x) * inv, uy = (y - center.y) * inv;
@@ -665,9 +700,9 @@ void emboss_shell(Bitmap &art, const Settings &settings) {
                     b += (sum_b / samples - b) * weight;
                 }
             }
-            const float hi = height_at(float(x + 2), float(y + 2));
-            const float lo = height_at(float(x - 2), float(y - 2));
-            float relief = (hi - lo) * 44.f;
+            const float hi = height_at(x+2*settings.lx,y+2*settings.ly);
+            const float lo = height_at(x-2*settings.lx,y-2*settings.ly);
+            float relief = (hi - lo) * .44f * settings.relief;
             // Let the molding fade out at the LCD and leave button legends intact.
             const float sx = 20.f + x * .95f, sy = 53.f + y * (467.f / 512.f);
             if (settings.lcd_enabled) {
@@ -832,12 +867,47 @@ std::unique_ptr<Image> finish_artwork(Image &source, Image *skin, Color tint, bo
                 (original.GetR() * .21f + original.GetG() * .72f + original.GetB() * .07f) / 255.f;
             float material = std::clamp((tone - .15f) / .23f, 0.f, 1.f) *
                                    (settings ? shell_coverage(settings->playstation, x, y, tone) : 1.f);
-            if((carbon || inside) && settings->playstation)
+            if(settings && settings->playstation)
                 material*=std::clamp((std::hypot(x-400.f,y-266.f)-24.f)/2.f,0.f,1.f);
+            // Re-dye the existing molded parts before shell finishing. Retain
+            // photographic seams, recesses and contact shadows at the edges.
+            if(settings && settings->partTint){
+                const bool sony=settings->playstation;
+                const bool pad=!settings->padStyle && (sony ?
+                    (x>=96 && x<=238 && y>=87 && y<=227 && tone<.44f):
+                    std::hypot((x-299.f)*.975f,y-280.f)<66.f);
+                const bool menu=sony && (std::abs(x-248)<15 || std::abs(x-552)<15) && std::abs(y-78)<24;
+                if(pad || menu){
+                    Color paint=menu?settings->menu:settings->direction;
+                    float mix=std::clamp((.42f-tone)*6.f,0.f,1.f)*std::clamp((tone-.035f)*12.f,0.f,1.f);
+                    if(sony){
+                        // Limit dye to the raised face. The black groove and
+                        // bright outer fillet can share the same source luma.
+                        const float dx=std::abs(x-167.f),dy=std::abs(y-156.f);
+                        const bool vertical=dy>dx;
+                        float u=std::min(dx,dy),v=std::max(dx,dy);
+                        float qx=u-(vertical?13.f:12.f),qy=v-(vertical?56.f:57.f);
+                        float dist=std::max(u-v+8.f,std::max(qx,qy)-8.f);
+                        if(qx>0 && qy>0)dist=std::max(dist,std::hypot(qx,qy)-8.f);
+                        if(menu)dist=std::hypot(std::min(std::abs(x-248.f),std::abs(x-552.f)),
+                                                std::max(0.f,std::abs(y-78.f)-8.f))-11.5f;
+                        mix*=std::clamp((1.f-dist)*.45f,0.f,1.f);
+                    }
+                    auto dye=[&](BYTE v,BYTE c){
+                        float dyed=std::min(255.f,c*(.32f+tone*2.6f)+tone*30);
+                        return BYTE(v+(dyed-v)*mix);
+                    };
+                    original=Color(original.GetA(),dye(original.GetR(),paint.GetR()),
+                                   dye(original.GetG(),paint.GetG()),dye(original.GetB(),paint.GetB()));
+                    material*=1-mix;
+                }
+            }
             Color ink(0, 0, 0, 0);
             if (skin)
                 print.GetPixel(x, y, &ink);
             float grain = 0;
+            const float projection=settings ? (x-400)*settings->lx+(y-230)*settings->ly : 0;
+            const float glint=std::max(0.f,1-std::abs(projection+145)/112);
             if (settings && settings->material) {
                 const auto noise = [](unsigned n) {
                     n = (n ^ (n >> 16)) * 0x7feb352dU;
@@ -847,9 +917,21 @@ std::unique_ptr<Image> finish_artwork(Image &source, Image *skin, Color tint, bo
                 const float fine = noise(x + y * 800);
                 switch (settings->material) {
                 case 1: grain=fine*4; break;
-                case 2: grain = 18 * noise(y * 800 + x / 24) + fine * 8 + 14 * std::sin(x * .022f); break;
+                case 2: grain = 5*noise(y*800+x/56)+fine*4+3*noise(y)+13*glint-8; break;
                 case 3: grain = 17 + fine * 22 + 28 * std::pow(std::max(0.f, std::cos((x+y) * .009f)), 8.f); break;
                 case 4: grain = -tone * 42 + fine * 15; break;
+                case 8: grain=fine*6+glint*14+tone*tone*9-15; break;
+                case 9: grain=glint*glint*glint*20+tone*6+fine*2; break;
+                case 10: grain=glint*8+fine*3-5; break;
+                case 11: {
+                    const float u=(x+y)*.7071f,v=(x-y+512)*.7071f;
+                    const bool warp=((int(u/4)+int(v/4))%4)<2;
+                    const float strand=warp?u:v;
+                    const float bundle=std::sin(std::fmod(strand,4.f)*.785398f);
+                    grain=fine*3+bundle*(warp?7+glint*5:4+glint*2)+
+                          .8f*std::cos(strand*3.14159f);
+                    break;
+                }
                 }
             }
             float clearcoat=0;
@@ -887,6 +969,7 @@ std::unique_ptr<Image> finish_artwork(Image &source, Image *skin, Color tint, bo
                     grain+=(float((seed>>24)&255)/255.f-.5f)*6.f;
                 }
             }
+            if(settings && settings->angle)contour+=std::clamp(((x-400)+(y-230)-projection)*.022f,-14.f,14.f);
             const float opacity = ink.GetA() / 255.f;
             Color board(0,0,0,0);
             float shine=0;
@@ -896,9 +979,11 @@ std::unique_ptr<Image> finish_artwork(Image &source, Image *skin, Color tint, bo
                 shine=std::max(0.f,tone-.77f)*125.f+stripe*stripe*10.f;
                 if (settings->material==6) grain=float((unsigned(x+y*800)*2654435761u)>>24)*.025f-3.f;
             }
-            const auto channel = [&](BYTE base, BYTE finish, BYTE pattern, BYTE layer, BYTE dye) {
+            const auto channel = [&](BYTE base, BYTE finish, BYTE pattern, BYTE layer, BYTE dye, float phase) {
                 const float pigment = (finish * (1.f - opacity) + pattern * opacity) / 255.f;
                 float colored = base * (.08f + .92f * pigment);
+                if(settings && settings->material==10)colored+=(4.f+2.f*glint)*std::sin(projection*.007f+phase);
+                if(settings && settings->material==11)colored=colored*.185f+tone*8;
                 if (carbon) {
                     const float depth=carbon[y*800+x]*(.20f+.8f*tone);
                     const float resin=depth*(.39f+.63f*finish/255.f)+tone*tone*(14.f+clearcoat);
@@ -917,9 +1002,9 @@ std::unique_ptr<Image> finish_artwork(Image &source, Image *skin, Color tint, bo
                 return BYTE(std::clamp(base + (colored + grain + contour*(.24f+.76f*colored/255.f) - base) * material, 0.f, 255.f));
             };
             finished->SetPixel(x, y,
-                               Color(original.GetA(), channel(original.GetR(), tint.GetR(), ink.GetR(), board.GetR(), settings ? settings->resin_tint.GetR() : 255),
-                                     channel(original.GetG(), tint.GetG(), ink.GetG(), board.GetG(), settings ? settings->resin_tint.GetG() : 255),
-                                     channel(original.GetB(), tint.GetB(), ink.GetB(), board.GetB(), settings ? settings->resin_tint.GetB() : 255)));
+                               Color(original.GetA(), channel(original.GetR(), tint.GetR(), ink.GetR(), board.GetR(), settings ? settings->resin_tint.GetR() : 255, 0.f),
+                                     channel(original.GetG(), tint.GetG(), ink.GetG(), board.GetG(), settings ? settings->resin_tint.GetG() : 255, 2.f),
+                                     channel(original.GetB(), tint.GetB(), ink.GetB(), board.GetB(), settings ? settings->resin_tint.GetB() : 255, 4.f)));
             if (settings && !settings->playstation && settings->grips && y > 140) {
                 const int mirrored = std::min(x, 799 - x);
                 const float down = float(y - 145);
@@ -1010,6 +1095,10 @@ void load_gif(GifPlayback &gif_state, const std::wstring &path, double now) {
         ending += std::max(2UL, delay) / 100.0;
         gif_state.frame_ends.push_back(ending);
     }
+    if(count>1){
+        auto decoder=std::make_unique<GifDecoder>();
+        if(decoder->start(gif,count))gif_state.decoder=std::move(decoder);
+    }
     gif_state.image = std::move(gif);
 }
 
@@ -1019,6 +1108,10 @@ void advance_gif(GifPlayback &gif_state, double now) {
     const auto &ends = gif_state.frame_ends;
     const double elapsed = std::fmod(now - gif_state.started, ends.back());
     const UINT frame = UINT(std::upper_bound(ends.begin(), ends.end(), elapsed) - ends.begin());
+    if(gif_state.decoder){
+        if(frame<ends.size())gif_state.decoder->advance(frame,gif_state.frame,gif_state.image);
+        return;
+    }
     if (frame != gif_state.frame && frame < ends.size()) {
         GUID frames = FrameDimensionTime;
         if (gif_state.image->SelectActiveFrame(&frames, frame) == Ok)
@@ -1026,7 +1119,7 @@ void advance_gif(GifPlayback &gif_state, double now) {
     }
 }
 
-void prepare_shell(ShellFX &fx, Image &source, const Settings &cfg) {
+void prepare_shell(ShellFX &fx, Image &source, const Settings &cfg,bool audience) {
     std::vector<BYTE> raw(width * height * 4);
     {
         Bitmap img(width, height, width*4, PixelFormat32bppARGB, raw.data());
@@ -1036,6 +1129,7 @@ void prepare_shell(ShellFX &fx, Image &source, const Settings &cfg) {
     const Point xbox[] = {{599,209},{651,157},{547,157},{598,105}};
     const Point sony[] = {{635,210},{693,154},{579,154},{635,97}};
     const Point *caps = cfg.playstation ? sony : xbox;
+    if (cfg.reflections) fx.stripes.resize(768);
     if (fx.gif.image) fx.film.resize(raw.size());
     for (int y = 53; y < height; ++y) {
         for (int x = 20; x < 780; ++x) {
@@ -1052,7 +1146,7 @@ void prepare_shell(ShellFX &fx, Image &source, const Settings &cfg) {
                     }
                 }
             }
-            if (!cfg.reactive && !cfg.internal_led && !fx.gif.image) continue;
+            if (!cfg.reactive && !audience && !cfg.internal_led && !cfg.reflections && !fx.gif.image) continue;
             const int u = (x-20)*800/760, v = (y-53)*512/467;
             const float tone = (.21f*pixel[2]+.72f*pixel[1]+.07f*pixel[0])/255.f;
             float mask = shell_coverage(cfg.playstation,u,v) * std::clamp((tone-.15f)/.23f,0.f,1.f);
@@ -1061,6 +1155,11 @@ void prepare_shell(ShellFX &fx, Image &source, const Settings &cfg) {
                 if (std::min(u,799-u) < 49 + .40f*down + .00184f*down*down) continue;
             }
             if (mask <= 0) continue;
+            if(audience)fx.audience.push_back({off,BYTE(mask*pixel[3]),BYTE((u+v/2)*255/1056)});
+            if (cfg.reflections) {
+                int band=384+int(((u-400)*cfg.lx+(v-230)*cfg.ly)*.5f);
+                fx.stripes[std::clamp(band,0,767)].push_back({off,BYTE(mask*pixel[3]),0});
+            }
             if (fx.gif.image) fx.print.push_back({off,BYTE(mask*224),BYTE(tone*255)});
             if (cfg.internal_led) {
                 const float side=float(std::min(u,799-u));
@@ -1084,7 +1183,7 @@ void prepare_shell(ShellFX &fx, Image &source, const Settings &cfg) {
 
 void apply_shell(Graphics &g, Overlay &o) {
     auto &fx = o.fx;
-    if (!fx.gif.image && fx.edge.empty() && fx.pulse<=0 &&
+    if (!o.stream.effect && fx.stripes.empty() && !fx.gif.image && fx.edge.empty() && fx.pulse<=0 &&
         std::none_of(fx.energy.begin(), fx.energy.end(), [](float e){return e>0;})) return;
     g.Flush(FlushIntentionSync);
     auto blend = [](BYTE &dst, int src, int a) {
@@ -1106,6 +1205,24 @@ void apply_shell(Graphics &g, Overlay &o) {
             for (int c=0;c<3;++c) blend(dst[c],src[c]*p.shade/255,a);
         }
     }
+    if(!fx.stripes.empty()){
+        const auto &cfg=o.settings;
+        constexpr int strength[]={8,15,18,16,5,24,14,18,16,26,18,12};
+        constexpr int spread[]={72,54,64,76,96,32,66,36,54,29,67,44};
+        const int radius=spread[cfg.material];
+        const float mid=312+108*(o.tilt.x*cfg.lx+o.tilt.y*cfg.ly);
+        for(int i=std::max(0,int(mid)-radius);i<=std::min(767,int(mid)+radius);++i){
+            const float d=(i-mid)/radius;
+            const float f=std::max(0.f,1-d*d);
+            const int level=int(strength[cfg.material]*f*f);
+            if(!level)continue;
+            for(auto p:fx.stripes[i]){
+                BYTE *dst=o.pixels.data()+p.offset;
+                const int a=p.strength*level/255;
+                for(int j=0;j<3;++j)blend(dst[j],dst[3],a);
+            }
+        }
+    }
     for (size_t i=0;i<4;++i) {
         if (fx.energy[i]<=0) continue;
         const Color color = o.settings.glow.GetA() ? o.settings.glow : o.settings.face_colors[i];
@@ -1123,6 +1240,20 @@ void apply_shell(Graphics &g, Overlay &o) {
             BYTE *dst=o.pixels.data()+p.offset;
             const int alpha=int(p.strength*fx.pulse);
             for(int k=0;k<3;++k)dst[k]=BYTE(std::min(255,dst[k]+rgb[k]*alpha/255));
+        }
+    }
+    if(o.stream.effect){
+        const int mode=o.stream.effect;
+        const float power=mode==1?.35f+.27f*std::sin(float(o.time)*7):.52f;
+        const Color tint=mode==4?o.settings.stream.color:mode==3?Color(255,45,197,255):Color(255,186,92,255);
+        BYTE colors[256][3];
+        for(int i=0;i<256;++i){
+            const BYTE rgb[]={tint.GetB(),tint.GetG(),tint.GetR()};
+            for(int j=0;j<3;++j)colors[i][j]=mode==2?BYTE(128+125*std::sin(i*.02454+o.time*3+j*2.094)):rgb[j];
+        }
+        for(auto p:fx.audience){
+            BYTE *dst=o.pixels.data()+p.offset;
+            for(int j=0;j<3;++j)blend(dst[j],colors[p.shade][j]*dst[3]/255,int(power*p.strength));
         }
     }
     if (fx.edge.empty()) return;
@@ -1149,6 +1280,12 @@ void apply_shell(Graphics &g, Overlay &o) {
 bool sameFinish(const Settings &a,const Settings &b){
     if(a.floating!=b.floating || a.playstation!=b.playstation)return false;
     if(a.floating)return true;
+    if(a.stream.enabled!=b.stream.enabled || a.stream.chat!=b.stream.chat || a.stream.points!=b.stream.points)return false;
+    if(a.angle!=b.angle || a.relief!=b.relief || a.reflections!=b.reflections ||
+       a.capFinish!=b.capFinish || a.lettering!=b.lettering || a.partTint!=b.partTint ||
+       a.padStyle!=b.padStyle || a.bumper.GetValue()!=b.bumper.GetValue() ||
+       a.triggerColor.GetValue()!=b.triggerColor.GetValue() || a.direction.GetValue()!=b.direction.GetValue() ||
+       a.stickTrim.GetValue()!=b.stickTrim.GetValue() || a.menu.GetValue()!=b.menu.GetValue())return false;
     if(a.material!=b.material || a.left_radius!=b.left_radius || a.right_radius!=b.right_radius ||
        a.shell.GetValue()!=b.shell.GetValue() || a.lcd_enabled!=b.lcd_enabled || a.logo_enabled!=b.logo_enabled ||
        a.grips!=b.grips || a.grip_color.GetValue()!=b.grip_color.GetValue() ||
@@ -1160,9 +1297,49 @@ bool sameFinish(const Settings &a,const Settings &b){
         if(a.face_colors[i].GetValue()!=b.face_colors[i].GetValue())return false;
     return true;
 }
-void update(void *data, obs_data_t *values) {
+void applyConfig(void *data, obs_data_t *values) {
     auto &overlay = *static_cast<Overlay *>(data);
     Settings settings;
+    const auto well_style = [](long long value) {
+        return (value >= 0 && value <= 8) || (value >= 12 && value <= lastWell) ? int(value) : 0;
+    };
+    settings.well_style = {
+        well_style(obs_data_get_int(values, "left_void")),
+        well_style(obs_data_get_int(values, "right_void")),
+    };
+    settings.studio=readStudio(values);
+    std::string config;
+    if(!overlay.previewOnly){
+        // Well selection and shader edits don't require restarting media or baking the shell.
+        // Keep the path in the comparison so a new panorama is always decoded.
+        auto *copy=obs_data_create();
+        obs_data_apply(copy,values);
+        for(auto k:{"studio_mode","studio_profile","studio_sky","left_void","right_void"})obs_data_erase(copy,k);
+        for(auto &range:studioRanges)obs_data_erase(copy,range.key);
+        if(auto *json=obs_data_get_json(copy))config=json;
+        obs_data_release(copy);
+        if(!config.empty() && config==overlay.bakedConfig &&
+           overlay.settings.playstation==pads110::isPS(values) &&
+           bool(overlay.settings.studio.mode)==bool(settings.studio.mode) &&
+           (!settings.studio.mode || overlay.studioModel)){
+            std::lock_guard lock(overlay.mutex);
+            for(int side=0;side<2;side++){
+                if(overlay.settings.well_style[side]==settings.well_style[side])continue;
+                overlay.scenes[side]={};
+                overlay.water[side]={};
+                overlay.well_flow[side]={};
+                overlay.void_animation[side]={};
+                overlay.settings.well_style[side]=settings.well_style[side];
+                overlay.frame_dirty=true;
+            }
+            overlay.settings.studio=settings.studio;
+            overlay.forceFrame=overlay.transformDirty=true;
+            overlay.nextFrame=0;
+            return;
+        }
+    }
+    std::shared_ptr<StudioModel> model;
+    std::shared_ptr<StudioSky> environment;
     settings.fade=obs_data_get_bool(values,"auto_fade");
     const auto fps=obs_data_get_int(values,"animation_fps");
     if(fps==15 || fps==24 || fps==30 || fps==45 || fps==60)settings.animationFps=int(fps);
@@ -1193,7 +1370,7 @@ void update(void *data, obs_data_t *values) {
         settings.centers[i]={float(obs_data_get_int(values,(key+"_x").c_str())),
                              float(obs_data_get_int(values,(key+"_y").c_str()))};
     }
-    settings.playstation = obs_data_get_int(values, "layout") == 1;
+    settings.playstation = pads110::isPS(values);
     for (size_t i=0;i<layer_count;++i) {
         const bool on=obs_data_get_bool(values,layer_keys[i]);
         const auto side=obs_data_get_int(values,(std::string(layer_keys[i])+"_side").c_str());
@@ -1227,13 +1404,6 @@ void update(void *data, obs_data_t *values) {
         rim.spread = float(get("spread", 5, 180));
     }
     settings.hide = obs_data_get_bool(values, "hide");
-    const auto well_style = [](long long value) {
-        return (value >= 0 && value <= 8) || (value >= 12 && value <= lastWell) ? int(value) : 0;
-    };
-    settings.well_style = {
-        well_style(obs_data_get_int(values, "left_void")),
-        well_style(obs_data_get_int(values, "right_void")),
-    };
     settings.grips = obs_data_get_bool(values, "xbox_grips");
     settings.grip_color = color(obs_data_get_int(values, "grip_color"));
     settings.lcd_enabled = obs_data_get_bool(values, "lcd_enabled");
@@ -1294,10 +1464,49 @@ void update(void *data, obs_data_t *values) {
     settings.rgb = obs_data_get_bool(values, "rgb_edge");
     settings.reactive = obs_data_get_bool(values, "reactive_shell");
     settings.icons = obs_data_get_bool(values, "use_icons");
-    settings.material = int(std::clamp(obs_data_get_int(values, "material"),0LL,7LL));
+    settings.material = int(std::clamp(obs_data_get_int(values, "material"),0LL,11LL));
+    auto option=[values](const char *key,int limit){return int(std::clamp<long long>(obs_data_get_int(values,key),0,limit));};
+    auto &tw=settings.stream;
+    auto flag=[&](const char *key){return obs_data_get_bool(values,key);};
+    tw.enabled=flag("tw_on");tw.alerts=flag("tw_alerts");tw.chat=flag("tw_chat");tw.points=flag("tw_points");
+    tw.interval=std::max(3,option("tw_interval",60));tw.duration=std::max(2,option("tw_duration",30));
+    tw.cooldown=std::max(1,option("tw_cooldown",300));tw.rewardCooldown=option("tw_reward_wait",300);
+    tw.color=color(obs_data_get_int(values,"tw_color"));
+    tw.reward=wide_string(obs_data_get_string(values,"tw_reward"));
+    tw.title=wide_string(obs_data_get_string(values,"tw_title"));
+    tw.caption=wide_string(obs_data_get_string(values,"tw_caption"));
+    for(int i=0;i<5;++i){
+        tw.widgets[i]=flag(widgetKeys[i]);
+        auto component=[&](const char *suffix,int low,int high){
+            auto k=std::string(widgetKeys[i])+suffix;
+            return .01f*std::clamp<long long>(obs_data_get_int(values,k.c_str()),low,high);
+        };
+        auto &p=tw.placement[i];
+        p.scale=component("_size",35,175);p.x=component("_x",-50,50);p.y=component("_y",-50,50);
+    }
+    tw.mode=option("feed_mode",2);tw.font=std::max(9,option("feed_font",22));
+    tw.durationChat=std::max(3,option("feed_duration",120));
+    tw.idle=std::max(3,option("feed_idle",120));tw.shade=option("feed_shade",100);
+    tw.hideCommands=flag("feed_commands");tw.hideBots=flag("feed_bots");
+    tw.ignored=wide_string(obs_data_get_string(values,"feed_ignore"));
+    settings.padStyle=option("pad_design",4);
+    settings.capFinish=option("cap_finish",4);
+    settings.lettering=option("letter_style",3);
+    settings.relief=option("mold_depth",175);
+    settings.angle=option("key_angle",360);
+    const float theta=(settings.angle+45)*.01745329252f;
+    settings.lx=std::cos(theta)*1.41421356f;
+    settings.ly=std::sin(theta)*1.41421356f;
+    settings.reflections=obs_data_get_bool(values,"tilt_glint");
+    settings.partTint=obs_data_get_bool(values,"part_colors");
+    settings.bumper=color(obs_data_get_int(values,"part_bumper"));
+    settings.triggerColor=color(obs_data_get_int(values,"part_trigger"));
+    settings.direction=color(obs_data_get_int(values,"part_pad"));
+    settings.stickTrim=color(obs_data_get_int(values,"part_stick"));
+    settings.menu=color(obs_data_get_int(values,"part_menu"));
     settings.clarity=std::clamp(obs_data_get_int(values,"shell_clarity")*.01f,0.f,1.f);
     settings.resin_tint=color(obs_data_get_int(values,"resin_tint"));
-    settings.internal_led=settings.material>=5 && obs_data_get_bool(values,"internal_led");
+    settings.internal_led=resinMaterial(settings.material) && obs_data_get_bool(values,"internal_led");
     settings.led_level=std::clamp(obs_data_get_int(values,"led_level")*.01f,0.f,1.f);
     settings.led_color=color(obs_data_get_int(values,"led_color"));
     std::array<std::unique_ptr<Image>, 4> icons;
@@ -1327,7 +1536,7 @@ void update(void *data, obs_data_t *values) {
                 skin.reset();
         }
         if (!skin)
-            blog(LOG_WARNING, "[Gamepad Overlay] Could not load shell skin: %s", path);
+            blog(LOG_WARNING, "[Gamepad Overlay] Could not load the selected shell skin.");
     }
     if (!settings.floating) {
         char *asset = obs_module_file(settings.playstation ? "dualshock4.png" : "xbox.png");
@@ -1341,7 +1550,7 @@ void update(void *data, obs_data_t *values) {
                     artwork.reset();
             }
             if (artwork)
-                blog(LOG_INFO, "[gamepad-overlay] Loaded controller artwork: %s", asset);
+                blog(LOG_INFO, "[gamepad-overlay] Loaded %s artwork", settings.playstation ? "PlayStation" : "Xbox");
             bfree(asset);
         }
     }
@@ -1354,7 +1563,7 @@ void update(void *data, obs_data_t *values) {
         }
     }
     std::unique_ptr<Bitmap> inside;
-    if (artwork && settings.material>=5) {
+    if (artwork && resinMaterial(settings.material)) {
         const bool frost=settings.material==6;
         const char *name=settings.playstation ? (frost?"ps-frost.png":"ps-inside.png")
                                               : (frost?"xbox-frost.png":"xbox-inside.png");
@@ -1370,8 +1579,14 @@ void update(void *data, obs_data_t *values) {
             settings.internal_led=false;
         }
     }
-    if (artwork && !settings.floating && (settings.rgb || settings.reactive || settings.internal_led || fx.gif.image))
-        prepare_shell(fx, *artwork, settings);
+    if(artwork && settings.studio.mode && !overlay.previewOnly){
+        model=overlay.studioModel;
+        if(!model || model->ps!=settings.playstation)model=buildStudioModel(*artwork,settings.playstation);
+        environment=studioEnvironment(obs_data_get_string(values,"studio_map"),overlay.studioSky);
+    }
+    const bool audience=overlay.previewOnly || (settings.stream.enabled && (settings.stream.chat||settings.stream.points));
+    if (artwork && !settings.floating && (audience || settings.rgb || settings.reactive || settings.internal_led || settings.reflections || fx.gif.image))
+        prepare_shell(fx, *artwork, settings,audience);
     if (artwork)
         artwork = finish_artwork(*artwork, skin.get(), settings.shell,
                                  settings.lcd_enabled && !settings.playstation, &settings, inside.get());
@@ -1394,6 +1609,7 @@ void update(void *data, obs_data_t *values) {
     for(int i:fxKeys)if(settings.fx[i].style!=overlay.settings.fx[i].style || settings.slot!=overlay.settings.slot)
         overlay.fxState[i]={};
     if (overlay.settings.slot != settings.slot) {
+        overlay.fallbackSlot=-1;overlay.probeDue=0;overlay.activeDevice=0;
         overlay.pad = {};
         overlay.connected = false;
 
@@ -1468,6 +1684,14 @@ void update(void *data, obs_data_t *values) {
     overlay.rest=overlay.drift=0;
     overlay.opacity=1;
     if (!settings.heatmap || overlay.settings.slot!=settings.slot) overlay.heat.fill(0);
+    if(!overlay.previewOnly && overlay.watching!=settings.stream.enabled){
+        overlay.watching=settings.stream.enabled;twitch::watch(overlay.watching);
+    }
+    overlay.stream.next=0;
+    overlay.studioModel=std::move(model);
+    overlay.studioSky=std::move(environment);
+    overlay.bakedConfig=std::move(config);
+    overlay.studioRequested=settings.studio.mode && !settings.floating && !overlay.previewOnly;
     overlay.settings = std::move(settings);
     overlay.icons = std::move(icons);
     if(!reuse){
@@ -1488,6 +1712,27 @@ void update(void *data, obs_data_t *values) {
     overlay.nextFrame=0;
 }
 
+void defaults(obs_data_t *);
+void update(void *data, obs_data_t *values){
+    auto &o=*static_cast<Overlay*>(data);
+    std::lock_guard guard(o.configLock);
+    o.inputRevision=pads110::revision.load();
+    o.inputConfig.reset();
+    if(obs_data_get_int(values,"layout")==2){
+        o.inputConfig.reset(obs_data_create());
+        defaults(o.inputConfig.get());
+        obs_data_apply(o.inputConfig.get(),values);
+    }
+    applyConfig(data,values);
+}
+void syncLayout(Overlay &o){
+    if(o.inputRevision.load()==pads110::revision.load())return;
+    std::lock_guard guard(o.configLock);
+    o.inputRevision=pads110::revision.load();
+    if(!o.inputConfig)return;
+    auto d=pads110::resolve(int(obs_data_get_int(o.inputConfig.get(),"slot")));
+    if(d.instance && d.ps!=o.settings.playstation)applyConfig(&o,o.inputConfig.get());
+}
 void run_overlay_worker(Overlay &overlay);
 
 // Keep OBS's default sampling and apply source opacity in the same sprite pass.
@@ -1543,6 +1788,7 @@ void *create(obs_data_t *values, obs_source_t *source) {
         overlay->worker = std::thread(run_overlay_worker, std::ref(*overlay));
     } catch (...) {
         obs_enter_graphics();
+        overlay->gpu.release();
         if(overlay->fadeEffect)gs_effect_destroy(overlay->fadeEffect);
     gs_texture_destroy(overlay->texture);
         obs_leave_graphics();
@@ -1560,7 +1806,9 @@ void destroy(void *data) {
     }
     overlay->work_ready.notify_one();
     overlay->worker.join();
+    if(overlay->watching)twitch::watch(false);
     obs_enter_graphics();
+    overlay->gpu.release();
     if(overlay->fadeEffect)gs_effect_destroy(overlay->fadeEffect);
     gs_texture_destroy(overlay->texture);
     obs_leave_graphics();
@@ -1808,6 +2056,7 @@ void behavior(Overlay &o,const XINPUT_GAMEPAD &pad,float dt) {
         const auto step=[&](float &v,float left,float right) {
             const float goal=(.65f*axis(left)+.35f*axis(right))*cfg.tilt_amount*.01f;
             const float next=std::abs(goal-v)<.001f ? goal : v+(goal-v)*follow;
+            if(cfg.reflections && !cfg.floating)o.frame_dirty|=next!=v;
             if(o.source)o.transformDirty|=next!=v;
             else o.frame_dirty|=next!=v;
             v=next;
@@ -1885,11 +2134,81 @@ void panel_tick(Overlay &o,const XINPUT_GAMEPAD &pad,bool connected,float dt){
     if(dirty){o.screen_cache={};o.frame_dirty=true;}
 }
 
+#include "lcd-chat.inl"
+#include "stream-render.inl"
+int gpuWell(const Overlay &o,size_t i){
+    if(!o.useStudio || o.settings.tuning[i][layer_count].custom)return 0;
+    int id=o.settings.well_style[i];
+    return id==1 || id==4 || id==16 || id==17 || id==25 ? id:0;
+}
+StudioFrame snapshotStudio(const Overlay &o){
+    StudioFrame f{};
+    if(!o.useStudio)return f;
+    auto &cfg=o.settings;
+    f.cfg=cfg.studio;
+    f.model=o.studioModel;
+    f.skyMap=o.studioSky;
+    f.time=o.time;f.tilt=o.tilt;
+    f.light={-cfg.lx*.707107f,-cfg.ly*.707107f};
+    f.metal=(cfg.material==2 || cfg.material==8)?.85f:.04f;
+    f.accent=cfg.glow.GetA()?cfg.glow:cfg.accent;
+    f.lcd=cfg.lcd_enabled;f.deep=cfg.deep_notch;
+    f.lt=o.pad.bLeftTrigger/255.f;f.rt=o.pad.bRightTrigger/255.f;
+    for(int i=0;i<4;i++){
+        f.down[i]=(o.pad.wButtons & cap_masks[i])?1.f:0.f;
+        float t=o.travel[12+i];
+        f.travel[i]=cfg.press_travel?t*t*(3-2*t)*cfg.press_depth*.01f:0;
+    }
+    for(int i=0;i<2;i++){
+        Point p=stick_center(cfg.playstation,i);
+        f.wells[i]={{20+p.x*.95f,53+p.y*467/512},position(o.pad,i),stick_radius(cfg,i),gpuWell(o,i),o.scenes[i].focus};
+    }
+    return f;
+}
 void advance_overlay(Overlay &overlay, float seconds) {
+    const bool active=overlay.studioRequested && overlay.studioReady && overlay.artwork && overlay.studioModel;
+    if(overlay.useStudio!=active){
+        overlay.useStudio=active;
+        overlay.forceFrame=overlay.frame_dirty=true;
+    }
     XINPUT_STATE state{};
-    const int slot = overlay.settings.slot;
-    const bool connected =
-        slot >= 0 && slot < XUSER_MAX_COUNT && XInputGetState(DWORD(slot), &state) == ERROR_SUCCESS;
+    int slot=overlay.settings.slot;
+    pads110::MotionBatch motion;
+    motion.since=overlay.lastMotion;
+    auto device=pads110::resolve(slot,&motion);
+    bool connected=device.instance!=0;
+    // Auto-detection retains SDL's chosen device. Use its exact XInput slot,
+    // including when another controller is also connected.
+    if(device.key>=0 && device.key<XUSER_MAX_COUNT){
+        motion.count=0;
+        connected=pads110::native::latest(unsigned(device.key),motion,state);
+    }else if(connected)state.Gamepad=device.pad;
+    else if(slot==pads110::automatic){
+        slot=overlay.fallbackSlot;
+        if(slot>=0)connected=pads110::native::latest(unsigned(slot),motion,state);
+        if(!connected && overlay.time>=overlay.probeDue){
+            overlay.probeDue=overlay.time+.5;
+            slot=-1;
+            for(int i=0;i<XUSER_MAX_COUNT;++i)if(XInputGetState(DWORD(i),&state)==ERROR_SUCCESS){
+                slot=i;connected=true;break;
+            }
+            overlay.fallbackSlot=slot;
+        }
+    }
+    if(motion.count)overlay.lastMotion=motion.frames[motion.count-1].stamp;
+    unsigned identity=device.instance?device.instance:connected?0x80000000u+unsigned(slot):0;
+    if(identity!=overlay.activeDevice){
+        motion.count=0;
+        overlay.activeDevice=identity;
+        overlay.presses.clear();
+        for(int i:fxKeys)overlay.fxState[i]={};
+        overlay.battery_due=0;
+        overlay.pad={};overlay.connected=false;
+        overlay.forceFrame=overlay.frame_dirty=true;
+        overlay.stick_layers={};overlay.water={};overlay.well_flow={};overlay.void_animation={};
+        for(auto &trail:overlay.trails)trail.clear();
+        overlay.trail_visible_until={};overlay.travel={};overlay.heat={};overlay.tilt={};
+    }
     auto pad = connected ? state.Gamepad : XINPUT_GAMEPAD{};
     if(overlay.demoTime>0){
         const int id=overlay.demoButton;
@@ -1911,12 +2230,12 @@ void advance_overlay(Overlay &overlay, float seconds) {
         panel_tick(overlay,pad,connected,seconds);
         const auto &lcd=overlay.settings.panel;
         const int mode = overlay.settings.lcd_mode;
-        if (overlay.sleep_mix < 1 && overlay.spectrum.mix >= 0 && int(overlay.time*24) != int((overlay.time+seconds)*24))
+        if ((overlay.sleep_mix < 1 || !overlay.stream.feed.empty()) && overlay.spectrum.mix >= 0 && int(overlay.time*24) != int((overlay.time+seconds)*24))
             overlay.frame_dirty |= overlay.spectrum.step();
         if (lcd.uses(mode,5) && (overlay.time >= overlay.battery_due || connected != overlay.connected)) {
             XINPUT_BATTERY_INFORMATION info{};
-            int state = -1;
-            if (connected && XInputGetBatteryInformation(DWORD(slot),BATTERY_DEVTYPE_GAMEPAD,&info)==ERROR_SUCCESS) {
+            int state = device.battery;
+            if (!device.instance && connected && XInputGetBatteryInformation(DWORD(slot),BATTERY_DEVTYPE_GAMEPAD,&info)==ERROR_SUCCESS) {
                 if (info.BatteryType == BATTERY_TYPE_WIRED) state=4;
                 else if (info.BatteryType == BATTERY_TYPE_ALKALINE || info.BatteryType == BATTERY_TYPE_NIMH)
                     state=int(info.BatteryLevel);
@@ -1951,6 +2270,19 @@ void advance_overlay(Overlay &overlay, float seconds) {
     overlay.pad = pad;
     const double previous_time = overlay.time;
     overlay.time += seconds;
+    auto &view=overlay.stream;
+    const auto &tw=overlay.settings.stream;
+    if((overlay.previewOnly && widgetPreviewUntil.load()>GetTickCount64()) || !view.feed.empty() || tw.enabled || tw.widgets[4] || view.effect || !view.value.empty() || (overlay.previewOnly && sampleStream.load())){
+        const auto stamp=GetTickCount64();
+        if(stamp>=view.next){
+            advanceStream(overlay,stamp,tw.enabled?twitch::read():twitch::Snapshot{});
+            view.next=stamp+125;
+        }
+        if(!view.feed.empty() && (tw.mode==2 || (tw.mode==0 && overlay.time-view.chatStart<.27))){
+            overlay.screen_cache={};overlay.frame_dirty=true;
+        }
+        if(view.effect)overlay.frame_dirty=true;
+    }
     auto &fx = overlay.fx;
     if (fx.gif.image) {
         const auto before = fx.gif.frame;
@@ -1974,7 +2306,10 @@ void advance_overlay(Overlay &overlay, float seconds) {
         }
     }
     for (auto *gif : {&overlay.lcd_gif, &overlay.logo_gif}) {
-        if (gif == &overlay.lcd_gif && overlay.sleep_mix >= 1) continue;
+        const auto &cfg=overlay.settings;
+        if(gif==&overlay.logo_gif && !cfg.logo_enabled)continue;
+        if(gif==&overlay.lcd_gif && (!cfg.lcd_enabled || !cfg.panel.uses(cfg.lcd_mode,1) ||
+           (overlay.sleep_mix>=1 && overlay.stream.feed.empty())))continue;
         if (!visible(gif==&overlay.lcd_gif ? 8:9)) continue;
         const UINT previous_frame = gif->frame;
         advance_gif(*gif, overlay.time);
@@ -1987,16 +2322,17 @@ void advance_overlay(Overlay &overlay, float seconds) {
         const int style = overlay.settings.well_style[i];
         const Point input = position(overlay.pad, i);
         advanceScene(overlay,i,input,seconds);
-        overlay.frame_dirty |= style>=pond ? std::floor(previous_time*30)!=std::floor(overlay.time*30) : style!=0;
+        if(gpuWell(overlay,i))overlay.transformDirty=true;
+        else overlay.frame_dirty |= style>=pond ? std::floor(previous_time*30)!=std::floor(overlay.time*30) : style!=0;
         auto &tune=overlay.settings.tuning[i][layer_count];
         Point response{std::clamp(input.x*tune.sense,-1.f,1.f),std::clamp(input.y*tune.sense,-1.f,1.f)};
-        update_void_animation(overlay.void_animation[i], connected && style<pond ? style : 0, response, seconds*tune.rate);
+        update_void_animation(overlay.void_animation[i], connected && style<pond && !gpuWell(overlay,i) ? style : 0, response, seconds*tune.rate);
         auto &pulse = overlay.void_animation[i].click_pulse;
         const WORD thumb = i ? XINPUT_GAMEPAD_RIGHT_THUMB : XINPUT_GAMEPAD_LEFT_THUMB;
         pulse = (newly_pressed & thumb) ? 1.f : std::max(0.f, pulse - seconds * 4.f);
         auto &surface = overlay.water[i];
         auto &flow = overlay.well_flow[i];
-        if (connected && style == 1)
+        if (connected && style == 1 && !gpuWell(overlay,i))
             update_water(surface, response, seconds*tune.rate);
         else if (surface.initialized)
             surface = {};
@@ -2021,8 +2357,26 @@ void advance_overlay(Overlay &overlay, float seconds) {
             continue;
         }
         while (!trail.empty() &&
-               (overlay.time - trail.front().time > lifetime || trail.size() >= 512))
+               (overlay.time - trail.front().time > lifetime || trail.size()+motion.count >= 512))
             trail.pop_front();
+        // Replay only intermediate stick points, never old buttons or cursor positions.
+        // Reject samples from before a pause or a different controller.
+        if(motion.count>1 && !trail.empty()){
+            const float r=overlay.artwork?stick_radius(overlay.settings,i):
+                (i?overlay.settings.right_radius:overlay.settings.left_radius);
+            const float tolerance=.35f/std::max(1.f,r-5.f);
+            for(size_t j=0;j+1<motion.count;j++){
+                const auto &sample=motion.frames[j];
+                const double age=std::chrono::duration<double>(overlay.lastMotion-sample.stamp).count();
+                if(age>std::min({.25,double(lifetime),std::max(.035,double(seconds)*1.5)}))continue;
+                const double when=std::max(overlay.time-age,trail.back().time);
+                const Point p=position(sample.pad,i),last=trail.back().position;
+                if(std::abs(p.x-last.x)+std::abs(p.y-last.y)<tolerance)continue;
+                trail.push_back({p,when});
+                overlay.trail_visible_until[i]=overlay.time+lifetime;
+                overlay.frame_dirty=true;
+            }
+        }
         if (!trail.empty()) {
             const Point last = trail.back().position;
             const float radius = overlay.artwork ? stick_radius(overlay.settings, i)
@@ -2033,7 +2387,14 @@ void advance_overlay(Overlay &overlay, float seconds) {
                 overlay.trail_visible_until[i] = overlay.time + lifetime;
         }
         overlay.frame_dirty |= previous_time < overlay.trail_visible_until[i];
-        trail.push_back({input, overlay.time});
+        // Once the line has faded, keep one anchor for the next movement.
+        if (overlay.time >= overlay.trail_visible_until[i] && !trail.empty() &&
+            input.x == trail.back().position.x && input.y == trail.back().position.y) {
+            if (trail.size() > 1) trail.erase(trail.begin(), trail.end()-1);
+            trail.back().time = overlay.time;
+        } else {
+            trail.push_back({input, overlay.time});
+        }
     }
 }
 
@@ -2711,7 +3072,7 @@ void stick(Graphics &g, const Overlay &overlay, size_t index, Point center, floa
     well.AddEllipse(center.x - radius, center.y - radius, radius * 2, radius * 2);
     const auto saved = g.Save();
     g.SetClip(&well, CombineModeIntersect);
-    if(style)composeWell(g,overlay,index,layer_count,center,radius,[&](Graphics &out){
+    if(style && !gpuWell(overlay,index))composeWell(g,overlay,index,layer_count,center,radius,[&](Graphics &out){
         draw_well_effect(out,overlay,index,center,radius);
     });
     const auto &cfg=overlay.settings;
@@ -2750,6 +3111,20 @@ void stick(Graphics &g, const Overlay &overlay, size_t index, Point center, floa
     const float lifetime=cfg.trail_seconds*trailTune.life;
     auto drawTrail=[&](Graphics &g){
     const auto &trail = overlay.trails[index];
+    // Group adjacent cubic segments by fade level instead of allocating a
+    // GDI+ pen and rasterizing a separate stroke for every input sample.
+    PointF curves[49];
+    int used=0,level=-1;
+    auto stroke=[&]{
+        if(used<4)return;
+        float remaining=(level+.5f)/24.f;
+        Pen pen(Color(BYTE(235 * remaining), accent.GetR(), accent.GetG(), accent.GetB()),
+                (1.f + 2.2f * remaining)*trailTune.density);
+        pen.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+        pen.SetLineJoin(LineJoinRound);
+        g.DrawBeziers(&pen,curves,used);
+        used=0;
+    };
     for (size_t i = 1; i < trail.size(); ++i) {
         const double age = overlay.time - trail[i].time;
         if (age >= lifetime)
@@ -2762,15 +3137,15 @@ void stick(Graphics &g, const Overlay &overlay, size_t index, Point center, floa
             continue;
         const Point previous = point(i > 1 ? i - 2 : i - 1);
         const Point next = point(std::min(i + 1, trail.size() - 1));
-        const float remaining = float(1 - age / lifetime);
-        Pen pen(Color(BYTE(235 * remaining), accent.GetR(), accent.GetG(), accent.GetB()),
-                (1.f + 2.2f * remaining)*trailTune.density);
-        pen.SetStartCap(LineCapRound);
-        pen.SetEndCap(LineCapRound);
-        g.DrawBezier(&pen, PointF(a.x, a.y),
-                     PointF(a.x + (b.x - previous.x) / 6, a.y + (b.y - previous.y) / 6),
-                     PointF(b.x - (next.x - a.x) / 6, b.y - (next.y - a.y) / 6), PointF(b.x, b.y));
+        const int bucket=std::clamp(int(24*(1-age/lifetime)),0,23);
+        if(bucket!=level || used==49)stroke();
+        level=bucket;
+        if(!used)curves[used++]=PointF(a.x,a.y);
+        curves[used++]=PointF(a.x+(b.x-previous.x)/6,a.y+(b.y-previous.y)/6);
+        curves[used++]=PointF(b.x-(next.x-a.x)/6,b.y-(next.y-a.y)/6);
+        curves[used++]=PointF(b.x,b.y);
     }
+    stroke();
     };
     if(shared[trail_layer] && style!=14 && overlay.trails[index].size()>1 && overlay.time<overlay.trail_visible_until[index])
         composeWell(g,overlay,index,trail_layer,center,radius,drawTrail);
@@ -2874,6 +3249,16 @@ void draw_logo_lcd(Graphics &g, Overlay &overlay) {
 #include "lcd-render.inl"
 void draw_panel_content(Graphics &g,Overlay &overlay,RectF screen,bool notched,int mode){
     const auto &settings=overlay.settings;
+    const bool sharing=!overlay.stream.feed.empty() &&
+        ((settings.panel.uses(settings.lcd_mode,3) && !overlay.track.title.empty()) ||
+         (settings.panel.uses(settings.lcd_mode,album_mode) && overlay.cover));
+    const auto safe=readable_panel(screen,notched);
+    const float musicHeight=std::min(safe.Height*.61f,safe.Height-21.f);
+    if(mode==chat_mode){
+        auto area=safe;
+        if(sharing){area.Y+=musicHeight;area.Height-=musicHeight;}
+        chatPanel(g,overlay,area);return;
+    }
     const bool backdrop=mode==6 && overlay.lcd_gif.image;
     if (backdrop) {
         draw_gif(g,overlay.lcd_gif,screen,settings.lcd_fill,settings.lcd_pan_x,settings.lcd_pan_y);
@@ -2887,6 +3272,48 @@ void draw_panel_content(Graphics &g,Overlay &overlay,RectF screen,bool notched,i
     if (notched && (mode != 1 || !settings.lcd_fill)) {
         screen.Height = screen.GetBottom() - 163.f;
         screen.Y = 163.f;
+    }
+    if(sharing && mode==album_mode)screen.Height=musicHeight;
+    if(sharing && (mode==3 || mode==6)){
+        const auto &song=overlay.track;
+        const float factor=std::min(1.45f,musicHeight/35.f);
+        const float side=28*factor,top=safe.Y+(musicHeight-30*factor)*.5f;
+        float left=safe.X+6;
+        if(overlay.cover){
+            const float crop=float(std::min(overlay.cover->GetWidth(),overlay.cover->GetHeight()));
+            g.DrawImage(overlay.cover.get(),RectF(left,top,side,side),
+                (overlay.cover->GetWidth()-crop)/2,(overlay.cover->GetHeight()-crop)/2,crop,crop,UnitPixel);
+            left+=side+4;
+        }
+        const float w=safe.GetRight()-6-left;
+        auto saved=g.Save();
+        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        auto caption=[&](const wchar_t *text,float y,float size,Color color){
+            Font measure(L"Segoe UI",size*factor,FontStyleBold,UnitPixel);
+            RectF bounds;g.MeasureString(text,-1,&measure,PointF(0,0),&bounds);
+            const float fit=std::clamp((w-2)/std::max(bounds.Width,1.f),.76f,1.f);
+            Font font(L"Segoe UI",size*factor*fit,FontStyleBold,UnitPixel);
+            StringFormat fmt;fmt.SetAlignment(StringAlignmentCenter);fmt.SetLineAlignment(StringAlignmentCenter);
+            fmt.SetFormatFlags(StringFormatFlagsNoWrap);fmt.SetTrimming(StringTrimmingEllipsisCharacter);
+            SolidBrush ink(color);
+            g.DrawString(text,-1,&font,RectF(left,top+y*factor,w,(size+4)*factor),&fmt,&ink);
+        };
+        caption(song.title.c_str(),0,12,settings.lcd_color);
+        caption(song.playing?song.artist.c_str():L"Paused",14,10,Color(255,226,229,235));
+        if(song.duration>0){
+            SolidBrush rail(Color(180,83,89,96)),fill(settings.lcd_color);
+            if(settings.spotify_bars && song.playing && musicHeight>57){
+                const float spacing=w/overlay.spectrum.bars.size();
+                SolidBrush bars(Color(215,245,248,255));
+                for(size_t i=0;i<overlay.spectrum.bars.size();++i){
+                    float h=1+7*overlay.spectrum.bars[i];
+                    g.FillRectangle(&bars,left+(i+.2f)*spacing,top+30*factor+9-h,spacing*.6f,h);
+                }
+            }
+            g.FillRectangle(&rail,left,top+28*factor,w,2.f);
+            g.FillRectangle(&fill,left,top+28*factor,w*std::clamp(float(song.progress),0.f,1.f),2.f);
+        }
+        g.Restore(saved);return;
     }
     if(mode==history_mode){draw_inputs(g,overlay,screen);return;}
     if(mode==album_mode){album_panel(g,overlay,full_glass,screen);return;}
@@ -3074,13 +3501,17 @@ void draw_lcd(Graphics &g, Overlay &overlay) {
         const float left=p.duration-float(overlay.time-overlay.boot_at);
         blend=std::clamp(left/std::min(.32f,p.duration*.25f),0.f,1.f);
     }
-    if(blend<1){
+    if(!overlay.stream.value.empty())streamCard(g,overlay.stream,safe,settings.stream);
+    else if(blend<1 || !overlay.stream.feed.empty()){
         if(settings.lcd_mode==stack_mode){
-            for(int i:p.order)if(p.layers[i].visible)
+            for(int i:p.order)if(p.layers[i].visible && (i!=chat_layer || !overlay.stream.feed.empty()))
                 composite_panel(g,overlay,screen,p.layers[i],[&](Graphics &out){content(out,lcd_ids[i]);});
-        }else content(g,settings.lcd_mode);
+        }else{
+            content(g,settings.lcd_mode);
+            if(!overlay.stream.feed.empty())composite_panel(g,overlay,screen,p.layers[chat_layer],[&](Graphics &out){content(out,chat_mode);});
+        }
     }
-    if(blend>0){
+    if(blend>0 && overlay.stream.value.empty() && overlay.stream.feed.empty()){
         LcdLayer transition;
         transition.alpha=blend;
         composite_panel(g,overlay,screen,transition,[&](Graphics &out){panel_animation(out,overlay,screen,safe);});
@@ -3138,13 +3569,15 @@ void floating_cap(Graphics &g, GraphicsPath &shape, Color base=Color(255,34,35,4
     g.DrawPath(&lip,&shape);
 }
 
+#include "molded-controls.inl"
 void floating_symbol(Graphics &g,const Overlay &o,GraphicsPath &shape,WORD mask,Color tint) {
     const auto &cfg=o.settings;
-    floating_cap(g,shape,cfg.full_face_color ? tint : Color(255,34,35,40));
+    const auto body=cfg.full_face_color ? tint : Color(255,34,35,40);
     RectF box;
     shape.GetBounds(&box);
     const float x=box.X+box.Width/2,y=box.Y+box.Height/2;
     const float r=std::min(box.Width,box.Height)*.246f;
+    molded::cap(g,box,cfg,body);
     size_t i=0;
     while (i<4 && cap_masks[i]!=mask) ++i;
     if (i==4) return;
@@ -3155,24 +3588,32 @@ void floating_symbol(Graphics &g,const Overlay &o,GraphicsPath &shape,WORD mask,
         g.DrawImage(icon,RectF(x-w/2,y-h/2,w,h));
         return;
     }
-    const Color color=cfg.full_face_color ? Color(255,24,25,30) : tint;
+    auto pigment=[](BYTE c){return BYTE(9+c*.89f);};
+    const Color color=cfg.full_face_color ? Color(255,24,25,30) : Color(255,pigment(tint.GetR()),pigment(tint.GetG()),pigment(tint.GetB()));
     if (!cfg.playstation) {
         const wchar_t *letters[]={L"A",L"B",L"X",L"Y"};
-        FontFamily family(L"Segoe UI");
+        const wchar_t *fonts[]={L"Segoe UI",L"Arial Narrow",L"Consolas",L"Georgia"};
+        FontFamily chosen(fonts[cfg.lettering]),fallback(L"Segoe UI");
+        auto &family=chosen.IsStyleAvailable(FontStyleBold)?chosen:fallback;
         GraphicsPath glyph;
-        glyph.AddString(letters[i],1,&family,FontStyleBold,r*2.68f,PointF(0,0),nullptr);
+        glyph.AddString(letters[i],1,&family,FontStyleBold,r*2.91f,PointF(0,0),nullptr);
         RectF bounds;
         glyph.GetBounds(&bounds);
         Matrix move;
-        move.Translate(x-bounds.X-bounds.Width/2,y-bounds.Y-bounds.Height/2);
+        const float scale=cfg.lettering==1?.82f:1.f;
+        move.Translate(x-scale*(bounds.X+bounds.Width/2),y-bounds.Y-bounds.Height/2);
+        move.Scale(scale,1);
         glyph.Transform(&move);
+        Pen recess(Color(132,4,4,6),1.5f);
+        recess.SetLineJoin(LineJoinRound);
+        g.DrawPath(&recess,&glyph);
         SolidBrush ink(color);
         g.FillPath(&ink,&glyph);
         return;
     }
-    Pen pen(color,2.9f);
+    Pen pen(color,3.7f);
     pen.SetLineJoin(LineJoinRound);
-    const float d=r*.82f;
+    const float d=r*.89f;
     if (i==0) {
         g.DrawLine(&pen,x-d,y-d,x+d,y+d);
         g.DrawLine(&pen,x-d,y+d,x+d,y-d);
@@ -3289,7 +3730,7 @@ void render_artwork(Graphics &g, Overlay &overlay) {
             const wchar_t *text=behind ? (ps ? (rightSide?L"R2":L"L2"):(rightSide?L"RT":L"LT"))
                                        : (ps ? (rightSide?L"R1":L"L1"):(rightSide?L"RB":L"LB"));
             auto draw=[&](Graphics &out) {
-                floating_cap(out,key);
+                floating_cap(out,key,cfg.partTint?(behind?cfg.triggerColor:cfg.bumper):Color(255,34,35,40));
                 if (!styled && (amount>0 || hot>0)) out.FillPath(&light,&key);
                 label(out,text,{center.x,y},15,!styled && amount>.65f ? Color(255,19,21,26):Color(255,227,231,239));
             };
@@ -3303,11 +3744,19 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         };
         const Color active = glow_color(Color(231, 242, 255));
         SolidBrush trigger_fill(
-            Color(255, level(19, active.GetR()), level(19, active.GetG()), level(21, active.GetB())));
+            Color(255, level(cfg.partTint?cfg.triggerColor.GetR():19, active.GetR()), level(cfg.partTint?cfg.triggerColor.GetG():19, active.GetG()), level(cfg.partTint?cfg.triggerColor.GetB():21, active.GetB())));
         if (behind && (styled || cfg.press_travel))
             for (auto &p:trigger_outline) p.Y+=4.f*(styled?fxDepth(overlay,fxId):value*cfg.press_depth/25500.f);
-        if (behind)
+        if (behind){
             g.FillPolygon(&trigger_fill, trigger_outline, int(count * 2));
+            if(cfg.partTint && !value){
+                LinearGradientBrush roll(trigger_outline[0],trigger_outline[count-1],
+                    Color(112,3,4,7),Color(60,5,6,8));
+                Color tones[]={Color(104,5,5,7),Color(25,245,246,255),Color(88,4,5,8)};
+                REAL stops[]={0,.48f,1};roll.SetInterpolationColors(tones,stops,3);
+                g.FillPolygon(&roll,trigger_outline,int(count*2));
+            }
+        }
         if (behind && hot>0 && value<31) {
             SolidBrush glow(heat_color(hot));
             g.FillPolygon(&glow,trigger_outline,int(count*2));
@@ -3317,13 +3766,30 @@ void render_artwork(Graphics &g, Overlay &overlay) {
             GraphicsPath triggerPath;
             triggerPath.AddPolygon(trigger_outline,int(count*2));fxPaint(g,overlay,fxId+8,triggerPath);
         }
-        if (!behind && (bumper_pressed || hot>0 || depth(shoulderKey)>0 || fxActive(overlay,fxId))) {
+        if (!behind && (cfg.partTint || bumper_pressed || hot>0 || depth(shoulderKey)>0 || fxActive(overlay,fxId))) {
             const Point tip = at((edge[0].x < 400 ? 126.f : 670.f) + 368, 512.f + 75.f);
             if (!ps && edge[0].x < 400) {
                 std::move_backward(bumper_outline, bumper_outline + count, bumper_outline + count + 1);
                 bumper_outline[0] = PointF(tip.x, tip.y);
             } else if (!ps) {
                 bumper_outline[count] = PointF(tip.x, tip.y);
+            }
+            if(cfg.partTint){
+                // Extend the dye into the trigger seam to avoid a white hairline.
+                GraphicsPath shellPart;
+                shellPart.AddPolygon(bumper_outline,int(count*2+(ps?0:1)));
+                RectF b;shellPart.GetBounds(&b);
+                auto tone=[&](float k,int bias){
+                    auto c=[&](int v){return BYTE(std::min(255,int(v*k)+bias));};
+                    return Color(249,c(cfg.bumper.GetR()),c(cfg.bumper.GetG()),c(cfg.bumper.GetB()));
+                };
+                Color stops[]={tone(.74f,2),tone(1,16),tone(.82f,5),tone(.52f,1)};
+                REAL t[]={0,.19f,.56f,1};
+                LinearGradientBrush coat(PointF(b.X,b.Y-2),PointF(b.X,b.GetBottom()+1),stops[0],stops[3]);
+                coat.SetInterpolationColors(stops,t,4);
+                g.FillPath(&coat,&shellPart);
+                Pen seamInk(tone(.52f,2),2.6f);
+                g.DrawLines(&seamInk,bumper_outline+(!ps && !rightSide?1:0),int(count));
             }
             if(styled){
                 GraphicsPath cap;cap.AddPolygon(bumper_outline,int(count*2+(ps?0:1)));
@@ -3386,7 +3852,7 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         const bool down=overlay.pad.wButtons & mask;
         const float hot=warmth(overlay,mask);
         if (floating && !cfg.visible[mask==XINPUT_GAMEPAD_BACK ? 10:11]) return;
-        if (!floating && !down && !hot && !depth(mask)) return;
+        if (!cfg.partTint && !floating && !down && !hot && !depth(mask)) return;
         const Point p = at(x, y);
         place(mask==XINPUT_GAMEPAD_BACK ? 10:11,p);
         GraphicsPath shape;
@@ -3404,9 +3870,13 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         if (floating) {
             const bool back=mask==XINPUT_GAMEPAD_BACK;
             overlay.caps[back?4:5].paint(g,Rect(int(p.x)-23,int(p.y)-23,46,49),[&](Graphics &out){
-                floating_cap(out,shape);
+                floating_cap(out,shape,cfg.partTint?cfg.menu:Color(255,34,35,40));
                 label(out,back ? L"-" : L"+",p,12,Color(255,230,230,230));
             });
+        }
+        if(cfg.partTint && !floating && !ps){
+            SolidBrush coat(Color(155,cfg.menu.GetR(),cfg.menu.GetG(),cfg.menu.GetB()));
+            g.FillPath(&coat,&shape);
         }
         depress(shape,depth(mask));
         if (!down) {
@@ -3572,12 +4042,13 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         }
         GraphicsPath shape;
         shape.AddClosedCurve(points.data(), int(points.size()), .2f);
-        if (floating && mask>=XINPUT_GAMEPAD_A) {
+        if ((floating || cfg.capFinish || cfg.full_face_color || (!ps && cfg.lettering)) && mask>=XINPUT_GAMEPAD_A) {
             RectF bounds;
             shape.GetBounds(&bounds);
-            const float radius=ps ? 25.5f:23.f;
+            const float radius=floating?(ps ? 25.5f:23.f):26.4f;
             shape.Reset();
-            shape.AddEllipse(bounds.X+bounds.Width/2-radius,bounds.Y+bounds.Height/2-radius,2*radius,2*radius);
+            const float ry=floating?radius:25.1f;
+            shape.AddEllipse(bounds.X+bounds.Width/2-radius,bounds.Y+bounds.Height/2-ry,2*radius,2*ry);
             if (paint_colors) {
                 floating_symbol(*paint_colors,overlay,shape,mask,tint);
                 return;
@@ -3588,6 +4059,10 @@ void render_artwork(Graphics &g, Overlay &overlay) {
             shape.GetBounds(&b);
             overlay.caps[slot].paint(g,Rect(int(b.X)-4,int(b.Y)-4,int(b.Width)+10,int(b.Height)+12),
                                      [&](Graphics &out){floating_cap(out,shape);});
+        }
+        if(cfg.partTint && floating && mask<=8){
+            SolidBrush dye(Color(185,cfg.direction.GetR(),cfg.direction.GetG(),cfg.direction.GetB()));
+            g.FillPath(&dye,&shape);
         }
         if(!paint_colors && cfg.fx[bitIndex(mask)].style){
             fxPaint(g,overlay,bitIndex(mask),shape);return;
@@ -3611,18 +4086,11 @@ void render_artwork(Graphics &g, Overlay &overlay) {
                 return;
             }
         }
-        if (paint_colors && !ps && !overlay.settings.full_face_color) return;
+        if (paint_colors && !ps) return;
         if (paint_colors && tint.GetA()) {
             const float r = tint.GetR() / 255.f;
             const float green = tint.GetG() / 255.f;
             const float b = tint.GetB() / 255.f;
-            ColorMatrix matrix = {{
-                {.21f * r, .21f * green, .21f * b, 0, 0},
-                {.72f * r, .72f * green, .72f * b, 0, 0},
-                {.07f * r, .07f * green, .07f * b, 0, 0},
-                {0, 0, 0, 1, 0},
-                {0, 0, 0, 0, 1},
-            }};
             // Select the bright painted glyph and preserve the dark cap underneath.
 
             ColorMatrix symbol = {{
@@ -3633,11 +4101,11 @@ void render_artwork(Graphics &g, Overlay &overlay) {
                 {r, green, b, -1.1f, 1},
             }};
             ImageAttributes tinted;
-            tinted.SetColorMatrix(overlay.settings.full_face_color ? &matrix : &symbol);
+            tinted.SetColorMatrix(&symbol);
             const GraphicsState saved = paint_colors->Save();
             paint_colors->SetClip(&shape, CombineModeIntersect);
-            if (ps && cfg.material>=5 && !cfg.full_face_color) {
-                // Keep clear-shell specular highlights outside the printed symbol mask.
+            {
+                // Keep specular highlights outside the printed symbol mask.
                 RectF glyph;
                 shape.GetBounds(&glyph);
                 glyph.Inflate(-4.f,-4.f);
@@ -3674,18 +4142,32 @@ void render_artwork(Graphics &g, Overlay &overlay) {
                 bottom = std::max(bottom, p.y);
             }
         }
-        constexpr int padding = 4;
+        constexpr int padding = 9;
         const int x = int(std::floor(left)) - padding, y = int(std::floor(top)) - padding;
         const Rect bounds(x, y, int(std::ceil(right)) - x + padding, int(std::ceil(bottom)) - y + padding);
         auto cache = std::make_unique<Bitmap>(bounds.Width, bounds.Height, PixelFormat32bppPARGB);
         if (cache->GetLastStatus() == Ok) {
-            Graphics painter(cache.get());
+            // Rasterize the vector legends at 3x once, then retain a native-size sprite.
+            const bool detail=floating || cfg.capFinish || cfg.full_face_color || (!ps && cfg.lettering);
+            std::unique_ptr<Bitmap> hi;
+            if(detail)hi=std::make_unique<Bitmap>(bounds.Width*3,bounds.Height*3,PixelFormat32bppPARGB);
+            if(hi && hi->GetLastStatus()!=Ok)hi.reset();
+            {
+            Graphics painter(hi?hi.get():cache.get());
+            if(hi)painter.ScaleTransform(3,3);
             painter.Clear(Color(0, 0, 0, 0));
             painter.SetSmoothingMode(g.GetSmoothingMode());
             painter.SetInterpolationMode(g.GetInterpolationMode());
             painter.TranslateTransform(float(-x), float(-y));
             for (size_t i = 0; i < std::size(face_inputs); ++i)
                 highlight(face_outlines[i], face_inputs[i], overlay.settings.face_colors[i], &painter);
+            }
+            if(hi){
+                Graphics resolve(cache.get());
+                resolve.SetPixelOffsetMode(PixelOffsetModeHalf);
+                resolve.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+                resolve.DrawImage(hi.get(),Rect(0,0,bounds.Width,bounds.Height));
+            }
             overlay.face_colors_bounds = bounds;
             overlay.face_colors_cache = std::move(cache);
         } else {
@@ -3699,6 +4181,41 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         highlight(face_outlines[i], face_inputs[i], overlay.settings.face_colors[i]);
     const Point dish=ps ? at(535,156) : at(667,792);
     place(3,dish);
+    if(cfg.padStyle && (!floating || cfg.visible[3])){
+        const auto style=cfg.padStyle;
+        const Color base=cfg.partTint?cfg.direction:Color(255,53,54,60);
+        const WORD masks[]={XINPUT_GAMEPAD_DPAD_UP,XINPUT_GAMEPAD_DPAD_RIGHT,
+                            XINPUT_GAMEPAD_DPAD_DOWN,XINPUT_GAMEPAD_DPAD_LEFT};
+        // Both the cached finish and the live press use the same rotated paths.
+        auto segment=[&](GraphicsPath &path,int i){
+            if(style>=3)path.AddPie(-60.5f,-60.5f,121.f,121.f,225.f,90.f);
+            else {
+                path.AddArc(-19.f,-59.f,10.f,10.f,180.f,90.f);
+                path.AddArc(9.f,-59.f,10.f,10.f,270.f,90.f);
+                if(style==2){
+                    path.AddLine(19.f,-54.f,19.f,-26.f);
+                    path.AddLine(19.f,-26.f,0.f,-7.f);
+                    path.AddLine(0.f,-7.f,-19.f,-26.f);
+                }else path.AddLine(19.f,-19.f,-19.f,-19.f);
+                path.CloseFigure();
+            }
+            Matrix m;m.Translate(dish.x,dish.y);m.Rotate(i*90.f);path.Transform(&m);
+        };
+        overlay.caps[10].paint(g,Rect(int(dish.x)-72,int(dish.y)-72,144,144),[&](Graphics &out){
+            molded::dish(out,dish,cfg,base);
+        });
+        for(int i=0;i<4;i++){
+            const WORD mask=masks[i];const int id=bitIndex(mask);
+            const float hot=warmth(overlay,mask);
+            if(!(overlay.pad.wButtons&mask) && !hot && !depth(mask) && !fxActive(overlay,id))continue;
+            GraphicsPath face;segment(face,i);
+            if(cfg.fx[id].style){fxPaint(g,overlay,id,face);continue;}
+            depress(face,depth(mask));
+            const auto c=glow_color(Color(239,246,255));
+            SolidBrush light(overlay.pad.wButtons&mask?Color(210,c.GetR(),c.GetG(),c.GetB()):heat_color(hot));
+            g.FillPath(&light,&face);
+        }
+    } else if(!cfg.padStyle){
     if (floating && cfg.visible[3] && !ps) {
         GraphicsPath cut;
         cut.AddEllipse(dish.x-62,dish.y-60,124.f,120.f);
@@ -3713,6 +4230,10 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         cross.Transform(&move);
         floating_cap(out,cross,Color(255,46,47,52));
         });
+    }
+    if(cfg.partTint && !ps && floating && cfg.visible[3]){
+        SolidBrush dye(Color(164,cfg.direction.GetR(),cfg.direction.GetG(),cfg.direction.GetB()));
+        g.FillEllipse(&dye,dish.x-61,dish.y-59,122.f,118.f);
     }
     // Trace the four directional faces of the Xbox dish in artwork coordinates.
     const auto xbox_direction = [&](WORD mask, int turns) {
@@ -3829,6 +4350,7 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         xbox_direction(XINPUT_GAMEPAD_DPAD_DOWN, 2);
         xbox_direction(XINPUT_GAMEPAD_DPAD_LEFT, 3);
     }
+        }
     if (floating || ps || !overlay.settings.lcd_enabled)
         lit(ps ? 616 : 715, ps ? 78 : 662, XINPUT_GAMEPAD_BACK, ps ? 12.f : 17.f, ps ? 19.f : 16.f);
     if (floating || ps || !overlay.settings.lcd_enabled)
@@ -3849,6 +4371,16 @@ void render_artwork(Graphics &g, Overlay &overlay) {
                                                         (ps ? at(894,269):at(872,788));
         const float r=stick_radius(cfg,i);
         stick(g,overlay,i,c,r);
+        if(cfg.partTint){
+            auto channel=[](BYTE v){return BYTE(10+v*.94f);};
+            const Color trim=cfg.stickTrim;
+            LinearGradientBrush roll(PointF(c.x-r*cfg.lx*.72f,c.y-r*cfg.ly*.72f),
+                PointF(c.x+r*cfg.lx*.72f,c.y+r*cfg.ly*.72f),
+                Color(245,channel(trim.GetR()),channel(trim.GetG()),channel(trim.GetB())),
+                Color(240,trim.GetR()/2,trim.GetG()/2,trim.GetB()/2));
+            Pen rim(&roll,2.2f);
+            g.DrawEllipse(&rim,c.x-r+1.3f,c.y-r+1.3f,2*r-2.6f,2*r-2.6f);
+        }
         if(fxActive(overlay,int(6+i)) || depth(1u<<(6+i))){
             GraphicsPath well;well.AddEllipse(c.x-r,c.y-r,2*r,2*r);
             if(cfg.fx[6+i].style)fxPaint(g,overlay,int(6+i),well);
@@ -3907,6 +4439,7 @@ void paint_frame(Overlay &overlay) {
 // Sample input every visible OBS tick. Only throttle the expensive image composition.
 bool frameDue(Overlay &o){
     if(!o.frame_dirty && !o.transformDirty)return false;
+    // Profiles change effect cost. Only the user's explicit limit caps input.
     const int fps=o.settings.animationFps;
     if(fps && !o.forceFrame && o.time+.00001<o.nextFrame)return false;
     if(fps && o.time+.00001>=o.nextFrame){
@@ -3927,10 +4460,11 @@ void run_overlay_worker(Overlay &overlay) {
                     return;
                 elapsed = std::exchange(overlay.pending_seconds, 0.f);
             }
+            syncLayout(overlay);
             std::lock_guard lock(overlay.mutex);
             advance_overlay(overlay, elapsed);
-            if (!overlay.paint_requested.exchange(false))
-                continue;
+            // A visible tick is the request. Depending on render() to arm the
+            // next paint skipped frames when tick and render traded places.
             if (!frameDue(overlay))
                 continue;
             const bool hide = (!overlay.connected && overlay.settings.hide) || overlay.opacity<=0;
@@ -3945,6 +4479,7 @@ void run_overlay_worker(Overlay &overlay) {
             }
             {
                 std::lock_guard completed(overlay.completed_mutex);
+                overlay.completedStudio=snapshotStudio(overlay);
                 overlay.completedAlpha=overlay.opacity;
                 overlay.completed_tilt=overlay.tilt;
                 overlay.completed_drift=overlay.drift;
@@ -3965,11 +4500,13 @@ void run_overlay_worker(Overlay &overlay) {
 
 void render(void *data, gs_effect_t *) {
     auto &overlay = *static_cast<Overlay *>(data);
-    overlay.paint_requested = true;
+    if(overlay.studioRequested && !overlay.gpu.tried)
+        overlay.studioReady=overlay.gpu.init();
     bool upload = false;
     {
         std::unique_lock lock(overlay.completed_mutex, std::try_to_lock);
         if (lock && overlay.completed_frame) {
+            overlay.visibleStudio=overlay.completedStudio;
             overlay.textureAlpha=overlay.completedAlpha;
             overlay.texture_tilt=overlay.completed_tilt;
             overlay.texture_drift=overlay.completed_drift;
@@ -3985,8 +4522,17 @@ void render(void *data, gs_effect_t *) {
         gs_texture_set_image(overlay.texture, overlay.upload_pixels.data(), width * 4, false);
         overlay.texture_ready = true;
     }
+    if(!overlay.visibleStudio.cfg.mode && !overlay.studioRequested && overlay.studioReady){
+        overlay.studioReady=false;
+        overlay.gpu.release();
+        overlay.gpu.tried=false;
+    }
     if (overlay.hide_texture || !overlay.texture_ready)
         return;
+    if(overlay.visibleStudio.cfg.mode && overlay.studioReady){
+        if(overlay.gpu.draw(overlay.visibleStudio,overlay.texture,overlay.textureAlpha,overlay.texture_drift))return;
+        overlay.studioReady=false;
+    }
     auto *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
     if(overlay.fadeEffect && overlay.textureAlpha<1){
         effect=overlay.fadeEffect;
@@ -3999,7 +4545,6 @@ void render(void *data, gs_effect_t *) {
         gs_matrix_push();
         gs_matrix_translate3f(400+7*t.x,260+overlay.texture_drift+9*t.y,0);
         gs_matrix_rotaa4f(0,0,1,.06981317f*t.x);
-        gs_matrix_scale3f(1-.035f*t.x*t.x,1-.09f*t.y*t.y,1);
         gs_matrix_translate3f(-400,-260,0);
     }
     while (gs_effect_loop(effect, "Draw"))
@@ -4008,6 +4553,11 @@ void render(void *data, gs_effect_t *) {
 }
 
 void defaults(obs_data_t *values) {
+    studioDefaults(values);
+    streamDefaults(values);
+    obs_data_set_default_int(values,"mold_depth",100);
+    for(auto key:{"part_bumper","part_trigger","part_pad","part_stick","part_menu"})
+        obs_data_set_default_int(values,key,0x363231);
     obs_data_set_default_int(values,"lcd_mode",stack_mode);
     tuneDefaults(values);
     fxDefaults(values);
@@ -4049,7 +4599,7 @@ void defaults(obs_data_t *values) {
         obs_data_set_default_int(values, (prefix + "segments").c_str(), 8);
         obs_data_set_default_double(values, (prefix + "core_width").c_str(), 2.8);
     }
-    obs_data_set_default_int(values, "layout", 1);
+    obs_data_set_default_int(values, "layout", 2);
     obs_data_set_default_bool(values,"skin_enabled",true);
     obs_data_set_default_bool(values, "xbox_grips", false);
     obs_data_set_default_int(values, "grip_color", 0x282525);
@@ -4063,7 +4613,7 @@ void defaults(obs_data_t *values) {
     obs_data_set_default_int(values, "lcd_speed", 50);
     obs_data_set_default_int(values, "lcd_size", 22);
     obs_data_set_default_int(values, "lcd_text_color", 0xeee757);
-    obs_data_set_default_int(values, "slot", 0);
+    obs_data_set_default_int(values, "slot", pads110::automatic);
     obs_data_set_default_int(values, "left", 56);
     obs_data_set_default_int(values, "right", 76);
     obs_data_set_default_bool(values,layer_keys[trail_layer],true);
@@ -4093,6 +4643,16 @@ bool update_property_visibility(obs_properties_t *props, obs_property_t *, obs_d
         show("button_fx",fxKey(i,f).c_str(),selectedFx==i && (customFx || &f==fxFields));
     show("appearance","skin_enabled",*obs_data_get_string(values,"skin")!=0);
     show("sticks","ring_radius",obs_data_get_bool(values,"stick_deadzone_ring"));
+    const auto renderer=obs_data_get_int(values,"studio_mode");
+    show("activity","studio_profile",renderer!=0);
+    show("activity","studio_sky",renderer!=0);
+    show("activity","studio_map",renderer!=0);
+    for(auto &range:studioRanges){
+        const std::string k=range.key;
+        const bool angle=k=="studio_yaw" || k=="studio_pitch";
+        show("activity",range.key,renderer && (!angle || renderer==2) &&
+            (k!="studio_grid" || obs_data_get_int(values,"studio_profile")==3));
+    }
     show("activity","press_depth",obs_data_get_bool(values,"press_travel"));
     show("activity","press_response",obs_data_get_bool(values,"press_travel"));
     show("activity","tilt_amount",obs_data_get_bool(values,"gyro_tilt"));
@@ -4116,7 +4676,7 @@ bool update_property_visibility(obs_properties_t *props, obs_property_t *, obs_d
     }
     const bool lcd = obs_data_get_bool(values, "lcd_enabled");
     const auto mode = obs_data_get_int(values, "lcd_mode");
-    const bool xbox = obs_data_get_int(values, "layout") == 0;
+    const bool xbox = !pads110::isPS(values);
     for (auto key : icon_keys)
         show("appearance", key, obs_data_get_bool(values, "use_icons"));
     const bool custom_faces = obs_data_get_bool(values, "custom_face_colors");
@@ -4144,8 +4704,11 @@ bool update_property_visibility(obs_properties_t *props, obs_property_t *, obs_d
     }
     show("appearance", "xbox_grips", xbox);
     show("appearance", "grip_color", xbox && obs_data_get_bool(values, "xbox_grips"));
-    const bool transparent=obs_data_get_int(values,"material")>=5;
+    const bool transparent=resinMaterial(obs_data_get_int(values,"material"));
     show("appearance","finish",!transparent);
+    for(auto key:{"part_bumper","part_trigger","part_pad","part_stick","part_menu"})
+        show("appearance",key,obs_data_get_bool(values,"part_colors"));
+    show("appearance","letter_style",obs_data_get_int(values,"layout")!=1);
     show("appearance","shell",!transparent && obs_data_get_int(values,"finish")==0);
     for(auto k:{"shell_clarity","resin_tint","internal_led"}) show("appearance",k,transparent);
     for(auto k:{"led_color","led_level"}) show("appearance",k,transparent && obs_data_get_bool(values,"internal_led"));
@@ -4203,9 +4766,10 @@ obs_properties_t *customizer_fields() {
     auto *display = obs_properties_create();
     auto *layout =
         obs_properties_add_list(controller, "layout", "Layout", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(layout, "Automatic", 2);
     obs_property_list_add_int(layout, "Xbox", 0);
     obs_property_list_add_int(layout, "PlayStation", 1);
-    obs_properties_add_int(controller, "slot", "XInput slot (0 is first)", 0, 3, 1);
+    pads110::populate(obs_properties_add_list(controller,"slot","Input device",OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT),-1);
     obs_properties_add_int_slider(sticks, "left", "Left stick radius", 30, 76, 1);
     obs_properties_add_int_slider(sticks, "right", "Right stick radius", 30, 90, 1);
     for (const auto &option :
@@ -4259,8 +4823,25 @@ obs_properties_t *customizer_fields() {
                             "Shell images (*.png *.gif)", nullptr);
 
     auto *surface = obs_properties_add_list(appearance, "material", "Shell material", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_properties_add_int_slider(appearance,"mold_depth","Contour depth (%)",0,175,1);
+    obs_properties_add_int_slider(appearance,"key_angle","Light rotation (degrees)",0,360,1);
+    obs_properties_add_bool(appearance,"tilt_glint","Tilt reflections");
+    auto choices=[&](const char *key,const char *title,std::initializer_list<const char*> items){
+        auto list=obs_properties_add_list(appearance,key,title,OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
+        int index=0;
+        for(auto item:items)obs_property_list_add_int(list,item,index++);
+    };
+    choices("pad_design","D-pad design",{"Original","Classic cross","Segmented","Metallic disc","Faceted"});
+    choices("cap_finish","Face button finish",{"Original","Matte","Glossy","Translucent","Metallic"});
+    choices("letter_style","Xbox lettering",{"Original","Condensed","Monospace","Serif"});
+    obs_properties_add_bool(appearance,"part_colors","Custom component colors");
+    obs_properties_add_color(appearance,"part_bumper","Bumpers");
+    obs_properties_add_color(appearance,"part_trigger","Triggers");
+    obs_properties_add_color(appearance,"part_pad","D-pad");
+    obs_properties_add_color(appearance,"part_stick","Stick rims");
+    obs_properties_add_color(appearance,"part_menu","Center buttons");
     int preset = 0;
-    for (auto name : {"Original", "Forged carbon", "Brushed aluminum", "Frosted glass", "Rubber", "Clear", "Frosted translucent", "Smoked"})
+    for (auto name : {"Original", "Forged carbon", "Brushed aluminum", "Frosted glass", "Rubber", "Clear", "Frosted translucent", "Smoked", "Anodized metal", "Ceramic", "Pearlescent", "Woven carbon"})
         obs_property_list_add_int(surface, name, preset++);
     obs_properties_add_int_slider(appearance,"shell_clarity","Shell transparency (%)",0,100,1);
     obs_properties_add_color(appearance,"resin_tint","Shell tint");
@@ -4364,8 +4945,10 @@ obs_properties_t *customizer_fields() {
     }
     obs_properties_add_group(props, layer_keys[rim_impact], "Rim Impact", OBS_GROUP_CHECKABLE, impact_options);
     obs_properties_add_group(props, "display", "LCD display", OBS_GROUP_NORMAL, display);
+    streamProperties(props);
     fxProperties(props);
     auto *activity=obs_properties_create();
+    studioProperties(activity);
     auto *rate=obs_properties_add_list(activity,"animation_fps","Animation frame limit",OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(rate,"Match OBS",0);
     for(int fps:{60,45,30,24,15})obs_property_list_add_int(rate,(std::to_string(fps)+" FPS").c_str(),fps);
@@ -4391,7 +4974,7 @@ obs_properties_t *customizer_fields() {
     obs_properties_add_bool(activity,"input_heat","Input heatmap");
     obs_properties_add_int_slider(activity,"heat_decay","Full heat fade time (seconds)",1,120,1);
     obs_properties_add_group(props,"activity","Motion and idle behavior",OBS_GROUP_NORMAL,activity);
-    for (auto key:{"auto_fade","idle_motion","input_heat","press_travel","gyro_tilt","well_light","light_trail"})
+    for (auto key:{"studio_mode","studio_profile","auto_fade","idle_motion","input_heat","press_travel","gyro_tilt","well_light","light_trail"})
         obs_property_set_modified_callback(obs_properties_get(activity,key),update_property_visibility);
     auto *layout_parts=obs_properties_create();
     auto *pick=obs_properties_add_list(layout_parts,"edit_part","Edit component",OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
@@ -4407,7 +4990,7 @@ obs_properties_t *customizer_fields() {
     obs_properties_add_group(props,"float_layout","Floating components (hide shell)",OBS_GROUP_CHECKABLE,layout_parts);
     obs_property_set_modified_callback(obs_properties_get(sticks,"stick_deadzone_ring"),update_property_visibility);
     obs_property_set_modified_callback(layout, update_property_visibility);
-    for (const char *field : {"material", "internal_led", "xbox_grips", "finish", "custom_glow", "custom_face_colors", "use_icons", "rgb_edge", "perimeter_mode"})
+    for (const char *field : {"part_colors", "material", "internal_led", "xbox_grips", "finish", "custom_glow", "custom_face_colors", "use_icons", "rgb_edge", "perimeter_mode"})
         obs_property_set_modified_callback(obs_properties_get(appearance, field), update_property_visibility);
     for (const char *field : {"lcd_enabled", "lcd_mode", "logo_lcd", "spotify_bars","panel_boot","panel_saver","panel_logo","panel_edit"})
         obs_property_set_modified_callback(obs_properties_get(display, field), update_property_visibility);
@@ -4441,11 +5024,14 @@ bool obs_module_load() {
     source.get_width = get_width;
     source.get_height = get_height;
     obs_register_source(&source);
+    pads110::start();
     start_update_check();
     return true;
 }
 
 void obs_module_unload() {
+    twitch::stop();
+    pads110::stop();
     stop_update_check();
     GdiplusShutdown(gdiplus_token);
 }

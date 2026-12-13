@@ -79,8 +79,11 @@ void check() {
     static const std::regex tag_field(R"tag("tag_name"\s*:\s*"([^"]+)")tag");
     std::smatch tag;
     Version latest{}, installed{};
+    const std::string version = GAMEPAD_OVERLAY_VERSION;
+    const auto suffix = version.find('-');
     if (std::regex_search(body, tag, tag_field) && parse_version(tag[1].str(), latest) &&
-        parse_version(GAMEPAD_OVERLAY_VERSION, installed) && latest > installed) {
+        parse_version(version.substr(0, suffix), installed) &&
+        (latest > installed || (suffix != std::string::npos && latest == installed))) {
         update_available = true;
         blog(LOG_INFO, "[Gamepad Overlay] Update available: %s. Open source properties for the release link.",
              tag[1].str().c_str());

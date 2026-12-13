@@ -22,6 +22,20 @@ Data copy(obs_data_t *from=nullptr) {
     }
     return result;
 }
+Data shareablePreset(obs_data_t *from) {
+    auto result=copy(from);
+    for (auto key : {"skin","studio_map","lcd_gif","logo_gif","boot_file","panel_png","lcd_text","tw_on","tw_client","tw_reward","tw_title","tw_caption","tw_custom","feed_ignore","panel_7_on"})
+        obs_data_unset_user_value(result.get(),key);
+    for (auto key : icon_keys) obs_data_unset_user_value(result.get(),key);
+    // Old scenes can also carry paths for retired options.
+    for(auto *item=obs_data_first(result.get());item;obs_data_item_next(&item)){
+        if(obs_data_item_gettype(item)!=OBS_DATA_STRING)continue;
+        const char *value=obs_data_item_get_string(item);
+        if(value && (strchr(value,'/') || strchr(value,'\\')))
+            obs_data_item_set_string(&item,"");
+    }
+    return result;
+}
 std::string utf8(const Str &s) {
     std::string result(WideCharToMultiByte(CP_UTF8,0,s.data(),int(s.size()),nullptr,0,nullptr,nullptr),0);
     WideCharToMultiByte(CP_UTF8,0,s.data(),int(s.size()),result.data(),int(result.size()),nullptr,nullptr);
@@ -76,6 +90,7 @@ struct Preview {
                     }
                 }
                 auto now=Clock::now();
+                syncLayout(*o);
                 advance_overlay(*o,std::min(.1f,std::chrono::duration<float>(now-last).count()));
                 last=now;
                 if(!o->frame_dirty) continue;
@@ -97,13 +112,16 @@ struct Preview {
     }
 };
 
-enum Page {Appearance,Buttons,ButtonFx,Wells,Effects,Rim,Display,Lighting,Floating,Idle,Presets,Pins,Active,Count};
+enum Page {Appearance,Buttons,ButtonFx,Wells,Effects,Rim,Display,Lighting,Floating,Idle,Twitch,Presets,Pins,Active,Count};
 constexpr const wchar_t *names[]={L"Appearance",L"Buttons",L"Button effects",L"Stick wells",L"Stick effects",L"Rim impact",
-    L"LCD displays",L"Lighting",L"Floating components",L"Motion & idle",L"Presets",L"Favorites",L"Active effects"};
+    L"LCD displays",L"Lighting",L"Floating components",L"Motion & idle",L"Twitch",L"Presets",L"Favorites",L"Active effects"};
 constexpr const wchar_t *icons[]={L"\uE790",L"\uE7FC",L"\uE945",L"\uECCA",L"\uE945",L"\uE81E",L"\uE7F4",
-    L"\uE706",L"\uE8FD",L"\uE708",L"\uE8B7",L"\uE734",L"\uE9D9"};
+    L"\uE706",L"\uE8FD",L"\uE708",L"\uE714",L"\uE8B7",L"\uE734",L"\uE9D9"};
 int category(const std::string &group,const std::string &k) {
+    if(k=="key_angle" || k=="tilt_glint")return Lighting;
+    if(k=="pad_design" || k=="letter_style" || k=="cap_finish" || k.find("part_")==0)return Buttons;
     if(group=="button_fx")return ButtonFx;
+    if(group=="twitch")return Twitch;
     if(group=="display") return Display;
     if(group=="activity") return Idle;
     if(group=="float_layout") return Floating;
@@ -118,7 +136,7 @@ struct Field { obs_property_t *prop; int page; Str section; bool visible; };
 constexpr const wchar_t *linkTargets[]={
     L"https://github.com/40469420/gamepad-overlay",L"https://x.com/Machixo",L"https://stick.adderall.pro"
 };
-enum Action {FxPick,FxDemo,FxCopy,FxPaste,FxGroup,FxClear,FxClearGroup,TuneView,TuneReset,OpenLink,ReleasePage,Scope,Nav,LayerRow,LayerSwitch,Demo,FieldClick,Clear,BadApple,Zoom,Background,Undo,Redo,Compare,Fold,Hex,Dropper,Swatch,Builtin,UsePreset,DiscardPreset,Reset,Apply,Cancel,Save,Load,Canvas,Scroll};
+enum Action {TwConnect,TwForget,TwTest,TwActivate,TwCopy,TwRenew,TwRegister,TwPaste,TwCancel,FxPick,FxDemo,FxCopy,FxPaste,FxGroup,FxClear,FxClearGroup,TuneView,TuneReset,OpenLink,ReleasePage,Scope,Nav,LayerRow,LayerSwitch,Demo,FieldClick,Clear,BadApple,Zoom,Background,Undo,Redo,Compare,Fold,Hex,Dropper,Swatch,Builtin,UsePreset,DiscardPreset,Reset,Apply,Cancel,Save,Load,Canvas,Scroll};
 struct Hit {RectF r; Action action; int index{}; obs_property_t *prop{};};
 constexpr DWORD fg=0xfff2f2f4, muted=0xffaaaab0, border=0xff39393e, dark=0xff171719;
 void box(Graphics &g,RectF r,DWORD fill,float radius=6) {
@@ -374,8 +392,18 @@ struct Editor : MenuText {
             } else if(type!=OBS_PROPERTY_BUTTON) fields.push_back({p,category(group,k),section,show});
         }
     }
+    unsigned deviceRevision{};
+    #include "twitch-panel.inl"
+    int deviceSelection=-2;
     void rebuild(){
         closeList();
+        unsigned revision=pads110::revision.load();
+        int selectedDevice=int(obs_data_get_int(data(),"slot"));
+        if(deviceRevision!=revision || selectedDevice!=deviceSelection){
+            deviceRevision=revision;deviceSelection=selectedDevice;
+            auto *group=obs_properties_get(props.get(),"controller");
+            if(group)pads110::populate(obs_properties_get(obs_property_group_content(group),"slot"),selectedDevice);
+        }
         update_property_visibility(props.get(),nullptr,data());
         fields.clear();collect(props.get());
         const auto prefix=tunePrefix(scope==2,tuneId());
@@ -431,7 +459,6 @@ struct Editor : MenuText {
                     const float cx=target.X+target.Width*.5f, cy=target.Y+target.Height*.5f;
                     g.TranslateTransform(cx+7*t.x*target.Width/800,cy+9*t.y*target.Height/520);
                     g.RotateTransform(4*t.x);
-                    g.ScaleTransform(1-.035f*t.x*t.x,1-.09f*t.y*t.y);
                     g.TranslateTransform(-cx,-cy);
                 }
                 g.DrawImage(&image,target,0,0,800,520,UnitPixel);
@@ -478,7 +505,7 @@ struct Editor : MenuText {
         };
         if(page==ButtonFx && query.empty()){
             const int id=fxSelected(data());
-            const bool ps=obs_data_get_int(data(),"layout")==1;
+            const bool ps=pads110::isPS(data());
             const auto title=[&](int i){return wide_string(fxNames[ps][i]);};
             text(g,L"Select a control here or on the preview",{x,y,span,24},13,muted);
             y+=30;
@@ -508,6 +535,8 @@ struct Editor : MenuText {
         if(page==Pins && query.empty()){
             text(g,L"Right-click a setting to pin or unpin it.",{x,y,span,31},13,muted);y+=40;
         }
+        const auto twState=twitch::read();
+        if(page==Twitch && query.empty())drawTwitch(g,twState,x,y,span);
         if(page==Presets && query.empty()) {
             text(g,L"Choose a look to preview",{x,y,span,26},15,fg,true);y+=31;
             float cell=(span-8)*.5f;
@@ -555,10 +584,21 @@ struct Editor : MenuText {
             y+=44;
         }
         for(auto &f:fields) {
+            if(f.page==Twitch && twState.login.empty())continue;
             if(!f.visible || (query.empty() && page!=Pins && f.page!=page)) continue;
             if(query.empty() && page==Pins && !pinned(obs_property_name(f.prop)))continue;
             auto *p=f.prop;
             const char *key=obs_property_name(p);
+            if(f.page==Twitch){
+                bool hide=false;
+                for(auto prefix:widgetKeys){
+                    const std::string start=std::string(prefix)+"_";
+                    if(!strncmp(key,start.c_str(),start.size())&&!obs_data_get_bool(data(),prefix))hide=true;
+                }
+                if(!strncmp(key,"feed_",5)&&!obs_data_get_bool(data(),"panel_7_on"))hide=true;
+                if((!strcmp(key,"tw_title")||!strcmp(key,"tw_caption"))&&!obs_data_get_bool(data(),"tw_custom"))hide=true;
+                if(hide)continue;
+            }
             if(query.empty() && page==Effects && tuning!=(std::strncmp(key,"tune_",5)==0))continue;
             if(!showTune(key))continue;
             Str name=wide_string(obs_property_description(p));
@@ -569,8 +609,16 @@ struct Editor : MenuText {
                 if(!query.empty() && !StrStrIW(term.c_str(),query.c_str()))continue;
                 group=names[f.page];
             } else if(f.page==Effects) group=type==OBS_PROPERTY_BOOL || tuning?L"":L"Shared trail and radius";
+            else if(f.page==Twitch){
+                if(!strcmp(key,"tw_on"))group=L"Connection";
+                else if(!strcmp(key,"tw_chat"))group=L"Viewer effects";
+                else if(!strcmp(key,"panel_7_on"))group=L"LCD chat";
+                else if(!strcmp(key,"tw_viewers"))group=L"LCD rotation";
+                else group=previous;
+            }
             else if(f.page==Idle){
-                if(!strcmp(key,"animation_fps"))group=L"Performance";
+                if(!strcmp(key,"studio_mode"))group=L"Studio rendering";
+                else if(!strcmp(key,"animation_fps"))group=L"Performance";
                 else if(!strcmp(key,"press_travel"))group=L"Button travel";
                 else if(!strcmp(key,"gyro_tilt"))group=L"Controller tilt";
                 else if(!strcmp(key,"well_light"))group=L"Stick reflections";
@@ -716,7 +764,7 @@ struct Editor : MenuText {
             text(g,value,{x+11,y,span-49,36});
             visibleHit(r,p);y+=49;
         }
-        if(!count)text(g,page==Pins && query.empty()?L"No favorites visible in this configuration.":L"No matching settings",{x,y,span,32},14,muted);
+        if(!count && (page!=Twitch || !query.empty()))text(g,page==Pins && query.empty()?L"No favorites visible in this configuration.":L"No matching settings",{x,y,span,32},14,muted);
         if(half)y+=43;
         limit=std::max(0.f,y+scroll-h+83);
         if(limit>0) {
@@ -756,7 +804,7 @@ struct Editor : MenuText {
         if(updateAvailable)button(g,{13,h-110,side-26,33},L"Update available",ReleasePage);
         box(g,{0,h-64,w,64},dark,0);
         box(g,{0,h-64,w,1},border,0);
-        if(page<Presets && query.empty())button(g,{16,h-49,125,35},L"Reset section",Reset);
+        if(page<Presets && query.empty() && (page!=Twitch || !twitch::read().login.empty()))button(g,{16,h-49,125,35},L"Reset section",Reset);
         else text(g,L"Gamepad Overlay",{17,h-49,130,35},13,muted,true);
         button(g,{151,h-49,73,35},L"Undo",Undo);
         button(g,{231,h-49,73,35},L"Redo",Redo);
@@ -802,6 +850,12 @@ struct Editor : MenuText {
         double v=std::clamp(lo+step*std::round((x-drag.r.X)/drag.r.Width*(hi-lo)/step),lo,hi);
         if(real?obs_data_get_double(data(),key)==v:obs_data_get_int(data(),key)==int(v))return;
         if(real)obs_data_set_double(data(),key,v);else setNumber(key,int(v));
+        for(int i=0;i<5;++i){
+            const auto prefix=std::string(widgetKeys[i])+"_";
+            if(!strncmp(key,prefix.c_str(),prefix.size())){
+                widgetPreview=i;widgetPreviewUntil=GetTickCount64()+3500;break;
+            }
+        }
         schedule();panelRefresh();
     }
     void field(Hit hit,float x){
@@ -853,7 +907,7 @@ struct Editor : MenuText {
                     OPENFILENAMEW of{sizeof(of)};of.hwndOwner=hwnd;of.lpstrFile=buf;of.nMaxFile=4096;
                     of.lpstrFilter=L"Shell images\0*.png;*.gif\0";of.Flags=OFN_NOCHANGEDIR|OFN_FILEMUSTEXIST;
                     if(GetOpenFileNameW(&of))path=utf8(buf);
-                }else path=file(false,false,std::string(k).find("icon_")==0 || std::string(k)=="panel_png");
+                }else path=file(false,false,std::string(k).find("icon_")==0 || std::string(k)=="panel_png" || std::string(k)=="studio_map");
                 if(path.empty())return;
             }
             snapshot();obs_data_set_string(data(),k,path.c_str());if(!strcmp(k,"skin"))obs_data_set_bool(data(),"skin_enabled",true);break;}
@@ -868,12 +922,13 @@ struct Editor : MenuText {
     }
     void pickPage(int next) {
         if(candidate && next!=Presets)finishInspect(false);
+        if(next==Twitch)twitch::restore();
         page=next;scroll=0;query.clear();SetWindowTextW(search,L"");refresh(false);
     }
     void canvas(float x,float y) {
         const float u=(x-controller.X)*800/controller.Width,v=(y-controller.Y)*520/controller.Height;
         if(page==ButtonFx && query.empty()){
-            const bool ps=obs_data_get_int(data(),"layout")==1;
+            const bool ps=pads110::isPS(data());
             const bool floating=obs_data_get_bool(data(),"float_layout");
             int best=-1;float distance=1;
             auto target=[&](int id,int part,float x,float y,float dx,float dy,float rx,float ry){
@@ -915,7 +970,7 @@ struct Editor : MenuText {
                 obs_data_set_int(data(),"edit_part",i);pickPage(Floating);rebuild();SetCapture(hwnd);return;
             }
         } else {
-            bool ps=obs_data_get_int(data(),"layout")==1;
+            bool ps=pads110::isPS(data());
             auto nearby=[&](float a,float b){return std::hypot(u-a,v-b)<74;};
             if(nearby(ps?279:212,ps?298:197)||nearby(ps?520:499,ps?298:305))pickPage(Wells);
             else if(std::abs(u-400)<115 && v<256)pickPage(Display);
@@ -930,12 +985,11 @@ struct Editor : MenuText {
         for(auto it=hits.rbegin();it!=hits.rend();++it) {
             Hit hit=*it;
             if(!hit.r.Contains(x,y))continue;
-            if(hit.action<=FxClearGroup){
+            if(((hit.action>=TwConnect && hit.action<=TwCancel)||hit.action==LayerRow||hit.action==LayerSwitch||hit.action==Demo||hit.action==FieldClick||hit.action==BadApple||hit.action==Clear)&&(y<56||y>h-64))continue;
+            switch(hit.action){
+            case FxPick:case FxDemo:case FxCopy:case FxPaste:case FxGroup:case FxClear:case FxClearGroup:
                 if(y>=56 && y<h-64)buttonAction(hit.action,hit.index);
                 return;
-            }
-            if((hit.action==LayerRow||hit.action==LayerSwitch||hit.action==Demo||hit.action==FieldClick||hit.action==BadApple||hit.action==Clear)&&(y<56||y>h-64))continue;
-            switch(hit.action){
             case Demo:{
                 auto v=copy(data());
                 obs_data_set_int(v.get(),"panel_demo",hit.index);
@@ -969,6 +1023,18 @@ struct Editor : MenuText {
                 }
                 return;
             case FieldClick:case BadApple:case Clear:field(hit,x);return;
+            case TwConnect:
+                setupOpen=true;twNotice.clear();scroll=0;panelRefresh();return;
+            case TwRegister:openTwitch(L"https://dev.twitch.tv/console/apps/create");return;
+            case TwActivate:openTwitch(twitch::read().activation);return;
+            case TwCopy:copyCode(twitch::read().code);return;
+            case TwRenew:if(!publicId.empty())requestCode();return;
+            case TwPaste:pasteClient();return;
+            case TwCancel:
+                if(awaitingLogin)twitch::cancel();
+                awaitingLogin=setupOpen=false;twNotice.clear();scroll=0;panelRefresh();return;
+            case TwTest:widgetPreviewUntil=0;sampleStream=GetTickCount64();notice(L"Preview started");return;
+            case TwForget:twitch::disconnect();scroll=0;panelRefresh();return;
             case OpenLink:
                 if(INT_PTR(ShellExecuteW(hwnd,L"open",linkTargets[hit.index],nullptr,nullptr,SW_SHOWNORMAL))<=32)
                     MessageBoxW(hwnd,linkTargets[hit.index],L"Could not open link",MB_ICONWARNING);
@@ -1024,7 +1090,11 @@ struct Editor : MenuText {
                 bool save=hit.action==Save;
                 auto path=file(save,true);if(path.empty())return;
                 if(save) {
-                    if(obs_data_save_json_pretty_safe(data(),path.c_str(),"tmp",nullptr))return;
+                    int choice=MessageBoxW(hwnd,L"Save a shareable preset?\n\nYes: omit local media paths and scrolling text.\nNo: keep them for a personal backup.",
+                        L"Save preset",MB_YESNOCANCEL|MB_ICONQUESTION);
+                    if(choice==IDCANCEL)return;
+                    auto saved=choice==IDYES?shareablePreset(data()):copy(data());
+                    if(obs_data_save_json_pretty_safe(saved.get(),path.c_str(),"tmp",nullptr))return;
                 } else {
                     Data preset(obs_data_create_from_json_file(path.c_str()),obs_data_release);
                     if(preset) {
@@ -1199,6 +1269,8 @@ INT_PTR CALLBACK dialog(HWND wnd,UINT msg,WPARAM wp,LPARAM lp) {
             if(LOWORD(wp)==12 && HIWORD(wp)==EN_KILLFOCUS)e->commitEdit();
             return TRUE;
         case WM_TIMER:
+            if(wp==1 && (e->page==Twitch || e->awaitingLogin))e->twitchTick();
+            if(wp==1 && e->deviceRevision!=pads110::revision.load() && !e->dropdown){e->rebuild();e->panelRefresh();}
             if(wp==3){e->showTip();return TRUE;}
             if(wp==2)e->submitLast();
             else {

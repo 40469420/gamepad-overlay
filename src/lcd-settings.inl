@@ -1,7 +1,8 @@
 // Stable IDs keep the original LCD presets and saved overlays compatible.
 constexpr int history_mode=7, album_mode=8, stack_mode=9;
-constexpr int lcd_ids[]={1,8,4,3,2,7,5};
-constexpr const char *lcd_names[]={"GIF","Album art","Visualizer","Spotify","Scrolling text","Input history","Battery"};
+constexpr int chat_mode=10,chat_layer=7;
+constexpr int lcd_ids[]={1,8,4,3,2,7,5,chat_mode};
+constexpr const char *lcd_names[]={"GIF","Album art","Visualizer","Spotify","Scrolling text","Input history","Battery","Twitch chat"};
 constexpr int lcd_count=int(std::size(lcd_ids));
 struct LcdLayer {
     bool visible{};

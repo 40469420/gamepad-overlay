@@ -108,7 +108,7 @@ void summary(Graphics &g,float x,float &y,float span){
     }
     for(int i:fxKeys){
         int style=fxRead(v,i)[0];
-        if(style)line(wide_string(fxStyles[style]),wide_string(fxNames[obs_data_get_int(v,"layout")==1][i]),ButtonFx);
+        if(style)line(wide_string(fxStyles[style]),wide_string(fxNames[pads110::isPS(v)][i]),ButtonFx);
     }
     for(auto &f:fields){
         auto type=obs_property_get_type(f.prop);auto k=obs_property_name(f.prop);
@@ -144,7 +144,7 @@ void showTip(){
     else if(k=="tune_target")hint+=L"\nChoose a layer to edit for the selected stick or both.";
     else if(k=="shell_clarity")hint+=L"\nHigher values reveal more of the internal hardware.";
     else if(k=="ring_radius")hint+=L"\nVisual guide only. Your game deadzone stays unchanged.";
-    else if(k=="slot")hint+=L"\nSelect which connected XInput controller drives this source.";
+    else if(k=="slot")hint+=L"\nAuto follows the first available gamepad. Select a name to keep this source on one device.";
     else if(type==OBS_PROPERTY_COLOR)hint+=L"\nClick the swatch for the picker or the code to edit HEX.";
     else if(type==OBS_PROPERTY_INT)hint+=L"\nRange  "+std::to_wstring(obs_property_int_min(hovered))+L" to "+std::to_wstring(obs_property_int_max(hovered));
     else if(type==OBS_PROPERTY_LIST)hint+=L"\nOpen to choose from "+std::to_wstring(obs_property_list_item_count(hovered))+L" options.";

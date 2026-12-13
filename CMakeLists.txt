@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
-project(gamepad-overlay VERSION 1.0.0 LANGUAGES CXX)
+project(gamepad-overlay VERSION 1.5.0 LANGUAGES C CXX)
+set(GAMEPAD_OVERLAY_PRERELEASE "-alpha")
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Gamepad Overlay requires 64-bit Windows.")
@@ -22,14 +23,30 @@ else()
   set(libobs_target OBS::libobs)
 endif()
 
-add_library(gamepad-overlay MODULE src/plugin.cpp src/update-check.cpp src/media.cpp)
+include(FetchContent)
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+foreach(feature VIDEO AUDIO RENDER GPU CAMERA DIALOG HAPTIC SENSOR TRAY)
+  set(SDL_${feature} OFF CACHE BOOL "" FORCE)
+endforeach()
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+FetchContent_Declare(SDL3
+  URL https://codeload.github.com/libsdl-org/SDL/zip/refs/tags/release-3.2.28
+  URL_HASH SHA256=a221b497324a2e6fe0543f55fde00e241f3e3f500e4a75c01d441a117911b89d)
+FetchContent_MakeAvailable(SDL3)
+install(FILES "${sdl3_SOURCE_DIR}/LICENSE.txt" DESTINATION data/obs-plugins/gamepad-overlay RENAME SDL-LICENSE.txt)
+
+add_library(gamepad-overlay MODULE src/plugin.cpp src/update-check.cpp src/media.cpp src/twitch.cpp)
 target_compile_features(gamepad-overlay PRIVATE cxx_std_17)
 target_compile_definitions(gamepad-overlay PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
-  GAMEPAD_OVERLAY_VERSION="${PROJECT_VERSION}" GAMEPAD_OVERLAY_VERSION_W=L"${PROJECT_VERSION}")
+  GAMEPAD_OVERLAY_VERSION="${PROJECT_VERSION}${GAMEPAD_OVERLAY_PRERELEASE}" GAMEPAD_OVERLAY_VERSION_W=L"${PROJECT_VERSION}${GAMEPAD_OVERLAY_PRERELEASE}")
 if(MSVC)
+  set_property(TARGET gamepad-overlay PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
   target_compile_options(gamepad-overlay PRIVATE /utf-8)
 endif()
-target_link_libraries(gamepad-overlay PRIVATE ${libobs_target} gdiplus xinput winhttp shell32 windowsapp shlwapi comdlg32)
+target_link_libraries(gamepad-overlay PRIVATE SDL3::SDL3-static ${libobs_target} gdiplus xinput winhttp advapi32 shell32 windowsapp shlwapi comdlg32)
 install(TARGETS gamepad-overlay RUNTIME DESTINATION obs-plugins/64bit
         LIBRARY DESTINATION obs-plugins/64bit)
 install(DIRECTORY data/ DESTINATION data)
