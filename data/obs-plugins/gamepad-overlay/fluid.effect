@@ -1,0 +1,97 @@
+uniform float4x4 ViewProj;
+uniform texture2d field;
+uniform float4 driveL;
+uniform float4 driveR;
+uniform float4 basin;
+uniform float4 dynamics;
+uniform float4 resetWell;
+sampler_state bilinear{
+    Filter = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+struct Vert{float4 pos:POSITION;float2 uv:TEXCOORD0;};
+Vert VS(Vert v){v.pos=mul(float4(v.pos.xyz,1.0),ViewProj);return v;}
+float4 neighbor(float2 p,float2 uv,float2 ds,float4 rest){
+    float2 q=p+ds;
+    if(dot(q,q)>1.0)return rest;
+    return field.Sample(bilinear,uv+ds*float2(0.25,0.5));
+}
+// Ink stores planar velocity in RG and two suspended pigments in BA.
+// Keep all backtraces inside this half of the atlas, even at full deflection.
+float4 inkSample(float2 p,float side){
+    float2 q=p/max(1.0,length(p)/(1.0-basin.z*0.5));
+    return field.Sample(bilinear,float2(0.25+0.5*side,0.5)+q*float2(0.25,0.5));
+}
+float4 moveInk(float2 p,float side,float4 drive,float4 c,float4 l,float4 r,float4 u,float4 d){
+    float dt=basin.w;
+    float frames=dt*60.0;
+    float2 velocity=inkSample(p-c.xy*dt,side).xy*pow(0.983,frames*dynamics.w);
+    float2 dx=float2(basin.z,0.0);
+    float2 dy=dx.yx;
+    // Dampen compression while retaining rotational motion in the wake.
+    float2 crossDiff=inkSample(p+dx+dy,side).xy+inkSample(p-dx-dy,side).xy
+                    -inkSample(p+dx-dy,side).xy-inkSample(p-dx+dy,side).xy;
+    float2 divGrad=float2(l.x+r.x-2.0*c.x,u.y+d.y-2.0*c.y)+0.25*crossDiff.yx;
+    velocity+=divGrad*(0.18*frames);
+    float speed=length(drive.zw)/dt;
+    float2 dir=drive.zw/max(0.000001,length(drive.zw));
+    float2 normal=float2(-dir.y,dir.x);
+    float2 offset=26.0*(p-drive.xy*0.846);
+    float distanceSq=dot(offset,offset);
+    float force=speed>0.12?min(speed,7.0)*dynamics.z:0.0;
+    float2 rotated=float2(-offset.y,offset.x);
+    float spin=clamp(-dot(offset,normal)*0.17,-0.7,0.7);
+    float2 push=(1.75*dir+rotated*spin)*exp(-distanceSq/22.0);
+    float2 a=offset+dir*3.8+normal*3.1;
+    float2 b=offset+dir*3.8-normal*3.1;
+    push+=0.43*(float2(-a.y,a.x)*exp(-dot(a,a)/16.0)-float2(-b.y,b.x)*exp(-dot(b,b)/16.0));
+    velocity=clamp(velocity+push*(force*frames/26.0),-1.73,1.73);
+    float2 wall=p/max(length(p),0.001);
+    velocity-=wall*max(0.0,dot(velocity,wall))*smoothstep(0.89,0.99,length(p));
+    float added=0.065*force*frames*exp(-distanceSq/7.7);
+    float ink=inkSample(p-velocity*dt,side).b*pow(0.982,frames*dynamics.w)+added;
+    float mist=inkSample(p-velocity*dt*0.72+float2(0.0,0.00173*frames),side).a*pow(0.989,frames*dynamics.w)+added*0.42;
+    return float4(velocity,min(ink,2.4),min(mist,2.0));
+}
+float4 PS(Vert v):TARGET{
+    float2 uv=v.uv;
+    float side=step(0.5,uv.x);
+    float2 p=uv*float2(4.0,2.0)-float2(1.0+2.0*side,1.0);
+    if(dot(p,p)>1.0)return float4(0.0,0.0,0.0,0.0);
+    float4 drive=lerp(driveL,driveR,side);
+    float style=lerp(basin.x,basin.y,side);
+    if(style==0.0 || style==17.0 || lerp(resetWell.x,resetWell.y,side)>0.5)
+        return float4(0.0,0.0,0.0,0.0);
+    if(resetWell.z>0.5)return field.Sample(bilinear,uv);
+    float rate=lerp(dynamics.x,dynamics.y,side);
+    float2 dx=float2(basin.z,0.0);
+    float2 dy=dx.yx;
+    float4 c=field.Sample(bilinear,uv);
+    float4 l=neighbor(p,uv,-dx,c);
+    float4 r=neighbor(p,uv,dx,c);
+    float4 u=neighbor(p,uv,-dy,c);
+    float4 d=neighbor(p,uv,dy,c);
+    if(style==4.0)return moveInk(p,side,drive,c,l,r,u,d);
+    float4 lap=l+r+u+d-4.0*c;
+    // Damped gravity waves plus the discrete biharmonic surface tension force.
+    float diagonal=neighbor(p,uv,dx+dy,c).r+neighbor(p,uv,dx-dy,c).r+
+                   neighbor(p,uv,dy-dx,c).r+neighbor(p,uv,-dx-dy,c).r;
+    float farH=neighbor(p,uv,dx*2.0,c).r+neighbor(p,uv,-dx*2.0,c).r+
+               neighbor(p,uv,dy*2.0,c).r+neighbor(p,uv,-dy*2.0,c).r;
+    float curvature=farH+2.0*diagonal-8.0*lap.r-12.0*c.r;
+    float2 delta=p-drive.xy*0.88;
+    float pressure=exp(-dot(delta,delta)*67.0);
+    float2 vel=clamp(drive.zw,-0.11,0.11);
+    float visc=style==16.0?0.955:0.985;
+    // A moving dipole raises the bow and draws down the wake. Diffuse
+    // momentum between cells and lose energy to the wall near the meniscus.
+    float impulse=pressure*dot(delta,vel)*6.0*dynamics.z;
+    float drag=dynamics.w+1.5*smoothstep(0.86,1.0,dot(p,p));
+    float diffusion=style==16.0?0.027:style==25.0?0.022:0.014;
+    float velocity=c.g*pow(visc,rate*drag)+rate*(0.157*lap.r-0.004*curvature+diffusion*lap.g)+impulse;
+    velocity=clamp(velocity,-0.52,0.52);
+    float h=clamp((c.r+velocity*rate)*0.999,-0.65,0.65);
+    return float4(h,velocity,0.0,0.0);
+}
+technique Draw{pass{vertex_shader=VS(v);pixel_shader=PS(v);}}

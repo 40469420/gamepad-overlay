@@ -1,0 +1,34 @@
+Gamepad Overlay 1.5.0
+Two PCs on one private network
+
+Streaming PC
+1. Close OBS. Use the setup EXE or merge the two folders from the Windows
+   ZIP into the OBS installation folder. Reopen OBS.
+2. Open the Gamepad Overlay source properties and launch Customizer.
+3. In Appearance, set Input device to Gaming PC over LAN.
+4. Click Create pairing code. Keep this code off stream.
+5. Apply the change and keep the source visible.
+
+Gaming PC
+1. Extract the sender ZIP. Start gamepad-sender.exe. OBS is not required.
+2. Pick your controller or leave Auto detect selected.
+3. Enter the code from OBS. Spaces and hyphens are optional.
+4. Leave Streaming PC IPv4 blank and click Start sending.
+5. Keep the sender running. You can minimize it while playing.
+
+The sender transmits controller state, layout family and battery information.
+It does not create a virtual controller. The link is encrypted. Codes are
+saved for the current Windows account and excluded from shared presets.
+Forget in OBS revokes the pairing across that account's LAN sources.
+Forget in the sender clears only its local copy.
+
+If discovery fails, stop sending, enter the streaming PC's private IPv4
+address and start again. Both PCs must be able to reach each other. If
+Windows asks, allow access on your private network. OBS listens on UDP
+47652. No port forwarding is needed. Only one OBS instance can listen.
+
+Check Appearance for connection state, round-trip time and recent packet
+loss. RTT measures the link, not the controller polling interval. Hiding the
+source and closing the preview pauses the listener. The sender reconnects
+automatically when the source is visible again. Select a local input device
+and Apply to return to a single-PC setup.

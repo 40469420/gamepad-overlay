@@ -1,8 +1,75 @@
+static const std::array<Point, 16> sonyPadContours[] = {
+    {{{191, 115},
+      {190, 125},
+      {185, 133},
+      {177, 140},
+      {167, 148},
+      {157, 140},
+      {149, 133},
+      {144, 125},
+      {143, 115},
+      {143, 105},
+      {148, 96},
+      {157, 90},
+      {167, 90},
+      {177, 90},
+      {186, 96},
+      {191, 105}}},
+    {{{190, 198},
+      {190, 208},
+      {186, 217},
+      {177, 223},
+      {167, 224},
+      {157, 223},
+      {148, 217},
+      {142, 208},
+      {143, 198},
+      {144, 188},
+      {149, 180},
+      {157, 173},
+      {167, 165},
+      {177, 173},
+      {185, 180},
+      {189, 189}}},
+    {{{158, 156},
+      {148, 166},
+      {142, 175},
+      {133, 179},
+      {123, 179},
+      {113, 180},
+      {104, 175},
+      {99, 166},
+      {99, 156},
+      {99, 146},
+      {104, 137},
+      {113, 132},
+      {123, 133},
+      {132, 134},
+      {142, 137},
+      {148, 146}}},
+    {{{234, 156},
+      {233, 166},
+      {229, 175},
+      {220, 179},
+      {210, 179},
+      {201, 178},
+      {191, 175},
+      {185, 166},
+      {176, 156},
+      {185, 146},
+      {192, 138},
+      {201, 134},
+      {210, 133},
+      {220, 132},
+      {229, 137},
+      {233, 146}}},
+};
 // The base mesh is calibrated to the front illustration. Derive the edge roll
 // from a distance transform of the unmodified artwork, never a tinted skin.
 struct StudioVertex {float x,y,z,u,v;};
 struct StudioModel {
     bool ps;
+    Point caps[4];
     std::vector<BYTE> normals;
     std::vector<StudioVertex> triangles;
 };
@@ -35,7 +102,11 @@ std::shared_ptr<StudioModel> buildStudioModel(Image &source,bool ps){
         float roll=std::max(0.f,1-dist[i]/53.f);
         float handle=(x-266)*.0095f;
         float swell=std::clamp((y-145)*.005f,0.f,1.f)*std::exp(-handle*handle);
-        z[i]=-15*roll*roll+11*swell-0.000047f*x*x-0.000075f*(y-245)*(y-245);
+        // Taper through the palm and keep the bridge flatter than the grips.
+        float palm=(x-(ps?248.f:239.f)-.19f*(y-255))*.0108f;
+        float grip=std::exp(-palm*palm-.000048f*(y-345)*(y-345));
+        float arch=std::exp(-.000042f*x*x-.000082f*(y-158)*(y-158));
+        z[i]=-16*roll*roll+7*swell+10*grip+2.4f*arch-.000042f*x*x-.000068f*(y-245)*(y-245);
     }
     for(int i=0;i<count;++i){
         int x=i%width,y=i/width;
@@ -56,65 +127,157 @@ std::shared_ptr<StudioModel> buildStudioModel(Image &source,bool ps){
         map[4*i+2]=byte(255*mask);map[4*i+3]=255;
     }
     auto &verts=model->triangles;
-    verts.reserve(56000);
+    verts.reserve(210000);
     auto vertex=[](float x,float y,float depth,int part,float u,float v){
         return StudioVertex{x,y,depth+256.f*part,u/width,v/height};
     };
     auto quad=[&](StudioVertex a,StudioVertex b,StudioVertex c,StudioVertex d){
         verts.insert(verts.end(),{a,b,c,a,c,d});
     };
-    // Trace the contour in small cells, including the concave inner grips.
-    for(int y=0;y<height;y+=3)for(int x=0;x<width;x+=3){
-        Point edge[4]{};
-        int hits=0;
-        auto test=[&](int ax,int ay,int bx,int by){
+    // Clip each rear tile to the alpha contour. The same intersections form
+    // the rounded shoulder, parting seam, grip roll and rear closure.
+    constexpr int cell=5;
+    std::vector<StudioVertex> walls;
+    walls.reserve(20000);
+    auto section=[&](Point p,int ring){
+        int a=int(p.x),b=int(p.y);
+        float dx=dist[id(a+8,b)]-dist[id(a-8,b)],dy=dist[id(a,b+8)]-dist[id(a,b-8)];
+        float len=std::max(.1f,std::hypot(dx,dy));dx/=len;dy/=len;
+        const float handle=std::clamp((p.y-178.f)/210.f,0.f,1.f);
+        const float z0=z[id(a,b)];
+        const float rear=-56.f-15.f*handle-std::min(10.f,dist[id(a,b)]*.25f);
+        constexpr float offsets[]={1.2f,.05f,.35f,1.4f,4.8f,9.f};
+        constexpr float fraction[]={0,.18f,.37f,.45f,.76f,1};
+        float d=offsets[ring];
+        if(ring==5)d*=std::max(0.f,1-dist[id(a,b)]/28.f);
+        return vertex(p.x+dx*d,p.y+dy*d,z0+(rear-z0)*fraction[ring],ring==5?12:1,
+                      p.x+dx*8,p.y+dy*8);
+    };
+    for(int y=0;y<height;y+=cell)for(int x=0;x<width;x+=cell){
+        Point edge[4]{},poly[8]{};
+        int hits=0,n=0;
+        auto segment=[&](int ax,int ay,int bx,int by){
             int lo=rgba[id(ax,ay)*4+3],hi=rgba[id(bx,by)*4+3];
+            if(lo>128)poly[n++]={ax+.5f,ay+.5f};
             if((lo>128)==(hi>128))return;
-            // Subpixel alpha crossing keeps the sidewall tangent to the rim.
-            int sx=(bx-ax)/3,sy=(by-ay)/3;
-            for(int j=1;j<=3;++j){
+            int sx=(bx-ax)/cell,sy=(by-ay)/cell;
+            for(int j=1;j<=cell;++j){
                 int value=rgba[id(ax+j*sx,ay+j*sy)*4+3];
                 if((value>128)!=(lo>128)){
                     float t=j-1+(128.5f-lo)/(value-lo);
-                    edge[hits++]={ax+sx*t+.5f,ay+sy*t+.5f};
+                    poly[n++]=edge[hits++]={ax+sx*t+.5f,ay+sy*t+.5f};
                     return;
                 }
                 lo=value;
             }
         };
-        test(x,y,x+3,y);test(x+3,y,x+3,y+3);test(x+3,y+3,x,y+3);test(x,y+3,x,y);
-        if(hits!=2)continue;
-        auto wall=[&](Point p,float drop,float inset){
-            int a=int(p.x),b=int(p.y);
-            float dx=dist[id(a+6,b)]-dist[id(a-6,b)],dy=dist[id(a,b+6)]-dist[id(a,b-6)];
-            float len=std::max(.1f,std::hypot(dx,dy));dx/=len;dy/=len;
-            return vertex(p.x+dx*inset,p.y+dy*inset,z[id(a,b)]-drop,1,p.x+dx*6,p.y+dy*6);
-        };
-        auto a=edge[0],b=edge[1];
-        quad(wall(a,0,1),wall(b,0,1),wall(b,26,.25f),wall(a,26,.25f));
-        quad(wall(a,26,.25f),wall(b,26,.25f),wall(b,46,4),wall(a,46,4));
+        segment(x,y,x+cell,y);segment(x+cell,y,x+cell,y+cell);
+        segment(x+cell,y+cell,x,y+cell);segment(x,y+cell,x,y);
+        if(n<3)continue;
+        auto a=section(poly[0],5),b=section(poly[1],5);
+        for(int j=2;j<n;j++){
+            auto c=section(poly[j],5);verts.insert(verts.end(),{a,c,b});b=c;
+        }
+        for(int j=0;j+1<hits;j+=2){
+            auto wall=[&](int k,int ring){
+                auto v=section(edge[k],ring);
+                if(ring==5)v.z-=11.f*256;
+                return v;
+            };
+            auto p=wall(j,0),q=wall(j+1,0);
+            for(int ring=1;ring<=5;ring++){
+                auto r=wall(j+1,ring),s=wall(j,ring);
+                walls.insert(walls.end(),{p,q,r,p,r,s});p=s;q=r;
+            }
+        }
     }
-    for(int y=0;y<height;y+=8)for(int x=0;x<width;x+=8){
-        int part=y<80 && x>80 && x<720?(x<400?6:7):0;
-        auto face=[&](int a,int b){return vertex(float(a),float(b),z[id(a,b)],part,float(a),float(b));};
-        quad(face(x,y),face(x+8,y),face(x+8,y+8),face(x,y+8));
+    verts.insert(verts.end(),walls.begin(),walls.end());
+    for(int y=0;y<height;y+=cell)for(int x=0;x<width;x+=cell){
+        // The front includes dynamic trigger and well pixels beyond the static silhouette.
+        auto face=[&](int a,int b){return vertex(float(a),float(b),z[id(a,b)],0,float(a),float(b));};
+        quad(face(x,y),face(x+cell,y),face(x+cell,y+cell),face(x,y+cell));
     }
-    const Point xbox[]={{599,209},{651,157},{547,157},{598,105}};
-    const Point sony[]={{635,210},{693,154},{579,154},{635,97}};
+    // Midpoints of the 16-point face outlines in the unscaled sprites.
+    const Point xbox[]={{598.5f,208},{650,157.5f},{545.5f,156},{597,104.5f}};
+    const Point sony[]={{635,209.5f},{693,153.5f},{577.5f,153.5f},{634.5f,97}};
     for(int i=0;i<4;i++){
         Point p=ps?sony[i]:xbox[i];
         float cx=20+p.x*.95f,cy=53+p.y*467/512;
-        float base=z[id(int(cx),int(cy))],radius=ps?26.f:24.2f;
-        auto ring=[&](int j,float r,float h){
+        model->caps[i]={cx,cy};
+        float base=z[id(int(cx),int(cy))],radius=ps?27.5f:26.5f;
+        auto ring=[&](int j,float r,float h,bool wall=false){
             float angle=j*.09817477f;
             float x=cx+std::cos(angle)*r,y=cy+std::sin(angle)*r*.97f;
-            return vertex(x,y,base+h,i+2,x,y);
+            return vertex(x,y,base+h,i+(wall?8:2),x,y);
         };
-        for(int j=0;j<64;j++){
-            quad(ring(j,radius,0),ring(j+1,radius,0),ring(j+1,radius,8),ring(j,radius,8));
+        // OBS draws without a depth buffer. Complete the barrel before
+        // drawing any of the bevel or cap, even on a steeply tilted shell.
+        for(int j=0;j<64;j++)
+            quad(ring(j,radius,0,true),ring(j+1,radius,0,true),ring(j+1,radius,8,true),ring(j,radius,8,true));
+        for(int j=0;j<64;j++)
             quad(ring(j,radius,8),ring(j+1,radius,8),ring(j+1,radius-2,10),ring(j,radius-2,10));
+        for(int j=0;j<64;j++)
             verts.insert(verts.end(),{ring(j,radius-2,10),ring(j+1,radius-2,10),ring(0,0,11)});
+    }
+    // The stock pad has a pivoted dish on Xbox and four separate keys on PS.
+    // Use the same outlines as the CPU highlights. Draw socket, wall, bevel,
+    // then face so each piece covers its back edge without a depth target.
+    for(int i=0;i<(ps?4:1);++i){
+        const int count=ps?64:72,part=ps?13+i:17;
+        Point contour[72]{},center{};
+        for(int j=0;j<count;j++){
+            float a=j*6.2831853f/count;
+            Point p{299.f+64.7f*std::cos(a),280.f+64.7f*std::sin(a)};
+            if(ps){
+                // Round the traced corners without overshooting into the next key.
+                auto &outline=sonyPadContours[i];
+                int k=j/4;
+                auto prev=outline[(k+15)%16],cur=outline[k],next=outline[(k+1)%16];
+                float t=(j%4)*.25f,l=.5f*(1-t)*(1-t),r=.5f*t*t;
+                p={l*prev.x+(1-l-r)*cur.x+r*next.x,l*prev.y+(1-l-r)*cur.y+r*next.y};
+            }
+            contour[j]={20.f+p.x*.95f,53.f+p.y*(467.f/512.f)};
+            center.x+=contour[j].x/count;center.y+=contour[j].y/count;
+        }
+        float base=z[id(int(center.x),int(center.y))];
+        auto edge=[&](int j,float size,float h,int layer){
+            auto q=contour[j%count];
+            float x=center.x+size*(q.x-center.x),y=center.y+size*(q.y-center.y);
+            return vertex(x,y,base+h,part+layer,x,y);
+        };
+        for(int j=0;j<count;j++){
+            const float seat=ps?1.025f:1.015f;
+            verts.insert(verts.end(),{edge(j,seat,0,10),edge(j+1,seat,0,10),edge(j,0,0,10)});
+        }
+        for(int j=0;j<count;j++)
+            quad(edge(j,1,-3,5),edge(j+1,1,-3,5),edge(j+1,1,ps?4.f:6.f,5),edge(j,1,ps?4.f:6.f,5));
+        for(int j=0;j<count;j++){
+            const float rim=ps?.92f:.966f;
+            const float top=ps?6.f:8.f;
+            quad(edge(j,1,top-2,0),edge(j+1,1,top-2,0),edge(j+1,rim,top,0),edge(j,rim,top,0));
+            verts.insert(verts.end(),{edge(j,rim,top,0),edge(j+1,rim,top,0),edge(j,0,ps?6.5f:6.f,0)});
         }
     }
+    return model;
+}
+
+// Immutable geometry depends only on the bundled illustration. A second
+// source or a renderer switch must not rebuild the same distance field.
+std::shared_ptr<StudioModel> stockModel(bool ps,Image *original=nullptr){
+    static std::mutex gate;
+    static std::shared_ptr<StudioModel> models[2];
+    std::lock_guard lock(gate);
+    auto &model=models[ps?1:0];
+    if(model)return model;
+    if(original)return model=buildStudioModel(*original,ps);
+    char *file=obs_module_file(ps?"dualshock4.png":"xbox.png");
+    if(!file)return {};
+    int size=MultiByteToWideChar(CP_UTF8,0,file,-1,nullptr,0);
+    std::wstring path(size,L'\0');
+    if(size)MultiByteToWideChar(CP_UTF8,0,file,-1,path.data(),size);
+    bfree(file);
+    if(!size)return {};
+    Image image(path.c_str());
+    if(image.GetLastStatus()==Ok)model=buildStudioModel(image,ps);
     return model;
 }

@@ -3,7 +3,7 @@
 namespace native {
 struct Slot {
     History history;
-    Clock::time_point until{};
+    Clock::time_point until{},retryAt{};
     bool connected{};
 };
 inline std::array<Slot,XUSER_MAX_COUNT> slots;
@@ -29,6 +29,7 @@ inline void run(){
             std::lock_guard guard(mutex);
             auto &s=slots[i];
             s.connected=ok;
+            s.retryAt=ok?Clock::time_point{}:stamp+std::chrono::milliseconds(200);
             if(ok){
                 Sample reading;
                 reading.instance=0x80000000u+i;
@@ -67,6 +68,7 @@ inline bool latest(unsigned id,MotionBatch &out,XINPUT_STATE &state){
         auto &s=slots[id];
         if(running){
             auto now=Clock::now();
+            if(now<s.retryAt)return false;
             bool asleep=s.until<=now;
             s.until=now+std::chrono::milliseconds(250);
             if(asleep)wake.notify_one();
@@ -75,12 +77,18 @@ inline bool latest(unsigned id,MotionBatch &out,XINPUT_STATE &state){
                 const auto &last=h.frames[(h.next+h.frames.size()-1)%h.frames.size()];
                 if(now-last.stamp<std::chrono::milliseconds(12)){
                     h.read(out);
-                    state.Gamepad=last.pad;
-                    return true;
+                    if(last.stamp>out.since && now-last.stamp<std::chrono::microseconds(500)){
+                        state.Gamepad=last.pad;
+                        return true;
+                    }
                 }
             }
         }
     }
-    return XInputGetState(id,&state)==ERROR_SUCCESS;
+    // Keep the trail's intermediate samples but place the cursor and
+    // button state at the drawing worker's tick, independent of poll phase.
+    if(XInputGetState(id,&state)!=ERROR_SUCCESS){out.count=0;return false;}
+    out.frames[out.count++]={Clock::now(),state.Gamepad};
+    return true;
 }
 } // namespace native

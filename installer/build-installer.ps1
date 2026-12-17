@@ -21,6 +21,8 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     "/resource:$stagePath\data\obs-plugins\gamepad-overlay\SDL-LICENSE.txt,SDL-LICENSE.txt" `
     "/resource:$stagePath\data\obs-plugins\gamepad-overlay\INTERIORS.txt,INTERIORS.txt" `
     "/resource:$stagePath\data\obs-plugins\gamepad-overlay\bad-apple.gif,bad-apple.gif" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\studio.effect,studio.effect" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\fluid.effect,fluid.effect" `
     "/resource:$stagePath\obs-plugins\64bit\gamepad-overlay.dll,gamepad-overlay.dll" `
     (Join-Path $PSScriptRoot 'Setup.cs')
 if ($LASTEXITCODE) { throw 'Installer compilation failed.' }

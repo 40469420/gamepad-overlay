@@ -2,6 +2,7 @@
 struct StudioSettings {
     int mode{}, profile{}, grid{};
     float rough{}, reflection{}, strength{}, grain{}, bounce{}, shadows{}, yaw{}, pitch{};
+    float azimuth{},elevation{},softness{},rotation{},impulse{},damping{};
     Color sky;
 };
 struct StudioRange {const char *key,*label;int initial,lo,hi;};
@@ -14,7 +15,13 @@ constexpr StudioRange studioRanges[]={
     {"studio_shadows","Contact shadows (%)",40,0,100},
     {"studio_yaw","Horizontal angle (degrees)",0,-15,15},
     {"studio_pitch","Vertical angle (degrees)",0,-15,15},
-    {"studio_grid","Liquid grid per well",80,40,128}
+    {"studio_grid","Liquid grid per well",80,40,128},
+    {"studio_azimuth","Key light rotation (degrees)",0,-180,180},
+    {"studio_elevation","Key light elevation (degrees)",52,12,85},
+    {"studio_softness","Shadow softness (%)",56,0,100},
+    {"studio_rotation","Environment rotation (degrees)",0,-180,180},
+    {"studio_impulse","Liquid response (%)",100,0,170},
+    {"studio_damping","Liquid damping (%)",50,0,100}
 };
 void studioDefaults(obs_data_t *v){
     obs_data_set_default_int(v,"studio_mode",0);
@@ -45,6 +52,9 @@ StudioSettings readStudio(obs_data_t *v){
     s.rough=read(0)*.01f;s.reflection=read(1)*.003f;s.grain=read(2)*.0008f;
     s.strength=read(3)*.006f;s.bounce=read(4)*.003f;s.shadows=read(5)*.01f;
     s.yaw=read(6)*.079333f;s.pitch=read(7)*.079333f;
+    s.azimuth=read(9)*.017453293f;s.elevation=read(10)*.017453293f;
+    s.softness=read(11)*.01f;s.rotation=read(12)/360.f;
+    s.impulse=read(13)*.01f;s.damping=.45f+read(14)*.011f;
     const auto c=obs_data_get_int(v,"studio_sky");
     s.sky=Color(255,BYTE(c),BYTE(c>>8),BYTE(c>>16));
     return s;

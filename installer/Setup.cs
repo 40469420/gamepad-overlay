@@ -6,7 +6,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyVersion("1.5.0.0")]
-[assembly: AssemblyInformationalVersion("1.5.0-alpha")]
+[assembly: AssemblyInformationalVersion("1.5.0")]
 [assembly: AssemblyProduct("Gamepad Overlay")]
 internal static class Setup
 {
@@ -24,9 +24,11 @@ internal static class Setup
         @"data\obs-plugins\gamepad-overlay\SDL-LICENSE.txt",
         @"data\obs-plugins\gamepad-overlay\INTERIORS.txt",
         @"data\obs-plugins\gamepad-overlay\bad-apple.gif",
+        @"data\obs-plugins\gamepad-overlay\studio.effect",
+        @"data\obs-plugins\gamepad-overlay\fluid.effect",
         @"obs-plugins\64bit\gamepad-overlay.dll"
     };
-    private static readonly string[] Resources = { "xbox.png", "dualshock4.png", "xbox-inside.png", "ps-inside.png", "xbox-frost.png", "ps-frost.png", "lcd-obs.png", "lcd-xbox.png", "lcd-ps.png", "LCD-ART.txt", "SDL-LICENSE.txt", "INTERIORS.txt", "bad-apple.gif", "gamepad-overlay.dll" };
+    private static readonly string[] Resources = { "xbox.png", "dualshock4.png", "xbox-inside.png", "ps-inside.png", "xbox-frost.png", "ps-frost.png", "lcd-obs.png", "lcd-xbox.png", "lcd-ps.png", "LCD-ART.txt", "SDL-LICENSE.txt", "INTERIORS.txt", "bad-apple.gif", "studio.effect", "fluid.effect", "gamepad-overlay.dll" };
 
     private const string ObsExecutable = @"bin\64bit\obs64.exe";
 

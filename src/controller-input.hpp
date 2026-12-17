@@ -1,5 +1,6 @@
 #pragma once
 #include <SDL3/SDL.h>
+#include "pad-link.hpp"
 #include <map>
 #include <condition_variable>
 
@@ -29,7 +30,7 @@ using Clock=std::chrono::steady_clock;
 struct Motion {Clock::time_point stamp; XINPUT_GAMEPAD pad;};
 struct MotionBatch {
     Clock::time_point since{};
-    std::array<Motion,64> frames;
+    std::array<Motion,65> frames; // 64 history entries plus the current frame read
     size_t count{};
 };
 struct History {
@@ -44,14 +45,15 @@ struct History {
     }
     void read(MotionBatch &batch) const {
         batch.count=0;
-        for(size_t n=count;n>0;--n){
-            const auto &v=frames[(next+frames.size()-n)%frames.size()];
-            if(v.stamp>batch.since)batch.frames[batch.count++]=v;
-        }
+        // Usually only a few readings were produced since the last frame.
+        size_t n=0;
+        while(n<count && frames[(next+frames.size()-1-n)%frames.size()].stamp>batch.since)++n;
+        for(;n;--n)batch.frames[batch.count++]=frames[(next+frames.size()-n)%frames.size()];
     }
 };
 #include "xinput-history.inl"
 inline std::vector<History> motion;
+inline Clock::time_point sdlActiveUntil{}; // protected by gate
 inline std::atomic<unsigned> revision{1};
 inline std::atomic<bool> stopping{false};
 inline std::thread reader;
@@ -169,11 +171,27 @@ inline void run(){
     if(!SDL_InitSubSystem(SDL_INIT_GAMEPAD)){blog(LOG_WARNING,"[Gamepad Overlay] Using XInput fallback");return;}
     SDL_SetGamepadEventsEnabled(false);SDL_SetJoystickEventsEnabled(false);
     try{
-        int n=0;
+        auto scanAt=Clock::now();
+        std::unique_ptr<void,decltype(&CloseHandle)> timer(
+            CreateWaitableTimerExW(nullptr,nullptr,0x00000002,TIMER_ALL_ACCESS),CloseHandle);
         while(!stopping){
-            collect(n==0,false);
-            if(opened.empty())n=0;else n=(n+1)%30;
-            std::this_thread::sleep_for(std::chrono::milliseconds(opened.empty()?200:8));
+            auto now=Clock::now();
+            const bool scan=now>=scanAt;
+            collect(scan,false);
+            if(scan)scanAt=now+std::chrono::milliseconds(240);
+            bool active;
+            {std::lock_guard lock(gate);active=now<sdlActiveUntil;}
+            // Native slots already have a sampler. Only poll SDL at high
+            // resolution when an SDL-only device is on a visible overlay.
+            if(!active || opened.empty()){
+                std::this_thread::sleep_for(std::chrono::milliseconds(opened.empty()?200:8));
+                if(opened.empty())scanAt=now;
+                continue;
+            }
+            LARGE_INTEGER due{};due.QuadPart=-40000;
+            if(timer && SetWaitableTimer(timer.get(),&due,0,nullptr,nullptr,FALSE))
+                WaitForSingleObject(timer.get(),16);
+            else std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
     }catch(...){blog(LOG_WARNING,"[Gamepad Overlay] Controller reader stopped");}
     order.clear();opened.clear();
@@ -182,14 +200,21 @@ inline void run(){
 }
 inline void start(){native::start();stopping=false;try{reader=std::thread(run);}catch(...){blog(LOG_WARNING,"[Gamepad Overlay] Using XInput fallback");}}
 inline void stop(){stopping=true;native::stop();if(reader.joinable())reader.join();}
+#ifndef GAMEPAD_SENDER
+#include "lan-receiver.inl"
+#endif
 inline Sample resolve(int key,MotionBatch *batch=nullptr){
+#ifndef GAMEPAD_SENDER
+    if(key==padlink::remote)return remoteInput::resolveRemote(batch);
+#endif
     Sample result;
     if(key>=0 && key<4){result.key=key;return result;}
     std::lock_guard lock(gate);
     for(const auto &d:devices)if(key==automatic || key==d.key){
         result.key=d.key;result.instance=d.instance;result.ps=d.ps;
         result.pad=d.pad;result.battery=d.battery;
-        if(batch && motion.size()==devices.size()){
+        if(batch && d.key>=XUSER_MAX_COUNT && motion.size()==devices.size()){
+            sdlActiveUntil=Clock::now()+std::chrono::milliseconds(250);
             motion[&d-devices.data()].read(*batch);
         }
         return result;
@@ -197,6 +222,7 @@ inline Sample resolve(int key,MotionBatch *batch=nullptr){
     result.key=key;
     return result;
 }
+#ifndef GAMEPAD_SENDER
 inline bool isPS(obs_data_t *v){
     auto layout=obs_data_get_int(v,"layout");
     return layout==1 || (layout==2 && resolve(int(obs_data_get_int(v,"slot"))).ps);
@@ -211,8 +237,10 @@ inline void populate(obs_property_t *p,int selected){
         add(devices.empty()?"Auto detect":"Auto: "+devices.front().name,automatic);
         for(auto &d:devices){add(d.name,d.key);found|=d.key==selected;if(d.key>=0&&d.key<4)listed[d.key]=true;}
     }
+    add("Gaming PC over LAN",padlink::remote);
     if(selected>=100 && !found)add("Selected controller (offline)",selected);
     for(int i=0;i<4;i++)if(!listed[i])add("XInput slot "+std::to_string(i)+" (fallback)",i);
 }
+#endif
 }
 

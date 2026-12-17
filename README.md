@@ -2,7 +2,7 @@
 
 Show stick movement, trigger pulls and button presses directly in OBS Studio. Pick an Xbox or PlayStation layout, then style it in the Controller Customizer while you watch the preview.
 
-**[Download for Windows x64](https://github.com/40469420/gamepad-overlay/releases/download/v1.0.0/gamepad-overlay-v1.0.0-setup.exe)** · [Manual ZIP](https://github.com/40469420/gamepad-overlay/releases/download/v1.0.0/gamepad-overlay-v1.0.0-windows-x64.zip) · [Release notes](https://github.com/40469420/gamepad-overlay/releases/tag/v1.0.0)
+**[Download for Windows x64](https://github.com/40469420/gamepad-overlay/releases/download/v1.5.0/gamepad-overlay-v1.5.0-setup.exe)** · [Manual ZIP](https://github.com/40469420/gamepad-overlay/releases/download/v1.5.0/gamepad-overlay-v1.5.0-windows-x64.zip) · [Gaming PC sender](https://github.com/40469420/gamepad-overlay/releases/download/v1.5.0/gamepad-overlay-v1.5.0-sender.zip) · [Release notes](https://github.com/40469420/gamepad-overlay/releases/tag/v1.5.0)
 
 | Xbox · Satin White | PlayStation · Sakura |
 |:---:|:---:|
@@ -14,13 +14,21 @@ Both previews use the plugin renderer with simulated input. The Xbox LCD plays B
 
 1. Close OBS Studio. Run the installer and confirm the detected OBS folder. For portable OBS, extract the manual ZIP into the folder containing `bin`, `data` and `obs-plugins`. Merge the two folders when prompted.
 2. Open OBS. Under **Sources**, select **+ → Gamepad Overlay**.
-3. Open **Properties → Open Controller Customizer**. Select your controller slot and layout, then move a stick to check the preview.
+3. Open **Properties → Open Controller Customizer**. In **Appearance**, choose your input device and layout, then move a stick to check the preview.
 4. Open **Presets**, choose a look, select **Load preset**, then **Apply**.
 
-Built for Windows x64 and OBS Studio 33.0.3. Both layouts read XInput. If your PlayStation controller doesn't respond, check that Windows exposes it as an XInput device and try another slot.
+The Windows x64 plugin supports SDL3 and XInput. The release build passed load tests in OBS Studio 31.1.2, 32.0.4 and 33.0.3.
+
+## Stream from a second PC
+
+Install the plugin on the streaming PC. In **Appearance → Input device**, select **Gaming PC over LAN**, create a pairing code and click **Apply**. Keep the code off stream. On the gaming PC, extract the sender ZIP, run `gamepad-sender.exe`, enter the code and click **Start sending**. Both PCs should be on the same private network.
+
+See the [dual-PC guide](docs/dual-pc.txt) for manual addressing, reconnects and pairing.
 
 ## Make it yours
 
+- **Rendering** — Choose Classic, GPU Studio or experimental 3D Studio in OBS. The Customizer preview stays in Classic. Check the OBS canvas to see the lighting, shadows and reflections.
+- **Twitch** — Show chat, alerts and channel stats on the LCD while GIFs and Spotify continue playing underneath.
 - **Stick wells** — Set each stick independently. Try Koi Pond, Liquid Mercury or Aurora, then layer trails, radar blips and rim impacts.
 - **Shell and buttons** — Change materials, lighting, button colors, icons and press depth. Add your own animated shell skin.
 - **LCD** — Play a GIF, show Spotify desktop playback, combine both, or arrange custom layers. The circular logo display can play its own GIF.
@@ -28,7 +36,7 @@ Built for Windows x64 and OBS Studio 33.0.3. Both layouts read XInput. If your P
 
 ## Build from source
 
-To build the installer, use the [complete source ZIP](https://github.com/40469420/gamepad-overlay/releases/download/v1.0.0/gamepad-overlay-v1.0.0-source.zip). If building from a Git checkout, copy `bad-apple.gif` from the manual ZIP to `data/obs-plugins/gamepad-overlay/` before staging.
+To build the installer, use the [complete source ZIP](https://github.com/40469420/gamepad-overlay/releases/download/v1.5.0/gamepad-overlay-v1.5.0-source.zip). If building from a Git checkout, copy `bad-apple.gif` from the manual ZIP to `data/obs-plugins/gamepad-overlay/` before staging.
 
 Use Visual Studio 2022 with C++ build tools, the Windows SDK, CMake 3.24 or newer and matching x64 [OBS development files](https://github.com/obsproject/obs-studio/tree/33.0.3).
 
@@ -37,6 +45,8 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_PREFIX_PATH="C:/pa
 cmake --build build --config Release
 cmake --install build --config Release --prefix stage
 ```
+
+CMake downloads SDL 3.2.28 on the first build. The standalone sender builds alongside the plugin. To package the staged files, run `./installer/build-installer.ps1 -Stage ./stage -Output ./gamepad-overlay-v1.5.0-setup.exe` in PowerShell.
 
 The OBS package should export `OBS::libobs`. For separate headers and libraries, replace the prefix argument with `-DOBS_INCLUDE_DIR="C:/path/to/include" -DOBS_IMPORT_LIBRARY="C:/path/to/obs.lib"`. Include the generated OBS configuration header.
 

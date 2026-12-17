@@ -93,11 +93,11 @@ void compare(bool pressed){
 }
 void summary(Graphics &g,float x,float &y,float span){
     auto *v=draft.get();
-    auto line=[&](Str label,Str detail,int dest){
+    auto line=[&](Str label,Str detail,int dest,int target=-1){
         box(g,{x,y,span,38},0xff29292e);
         text(g,label,{x+10,y,span*.61f,38},13,fg);
         text(g,detail,{x+span*.65f,y,span*.34f,38},12,muted,false,true);
-        if(y>=56 && y<h-65)hits.push_back({{x,y,span,38},Nav,dest});
+        if(y>=56 && y<h-65)hits.push_back({{x,y,span,38},target<0?Nav:FxJump,target<0?dest:target});
         y+=44;
     };
     for(auto k:{"left_void","right_void","lcd_mode"}){
@@ -108,7 +108,7 @@ void summary(Graphics &g,float x,float &y,float span){
     }
     for(int i:fxKeys){
         int style=fxRead(v,i)[0];
-        if(style)line(wide_string(fxStyles[style]),wide_string(fxNames[pads110::isPS(v)][i]),ButtonFx);
+        if(style)line(wide_string(fxStyles[style]),wide_string(fxNames[pads110::isPS(v)][i]),ButtonFx,i);
     }
     for(auto &f:fields){
         auto type=obs_property_get_type(f.prop);auto k=obs_property_name(f.prop);
@@ -145,6 +145,8 @@ void showTip(){
     else if(k=="shell_clarity")hint+=L"\nHigher values reveal more of the internal hardware.";
     else if(k=="ring_radius")hint+=L"\nVisual guide only. Your game deadzone stays unchanged.";
     else if(k=="slot")hint+=L"\nAuto follows the first available gamepad. Select a name to keep this source on one device.";
+    else if(type==OBS_PROPERTY_COLOR && page==ButtonFx && query.empty())
+        hint+=L"\nSelect a color to edit. Click its swatch to open the picker.";
     else if(type==OBS_PROPERTY_COLOR)hint+=L"\nClick the swatch for the picker or the code to edit HEX.";
     else if(type==OBS_PROPERTY_INT)hint+=L"\nRange  "+std::to_wstring(obs_property_int_min(hovered))+L" to "+std::to_wstring(obs_property_int_max(hovered));
     else if(type==OBS_PROPERTY_LIST)hint+=L"\nOpen to choose from "+std::to_wstring(obs_property_list_item_count(hovered))+L" options.";

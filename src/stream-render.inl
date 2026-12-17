@@ -70,6 +70,7 @@ void advanceStream(Overlay &o,uint64_t now,twitch::Snapshot data){
         }
     }
     if(v.card!=card||v.title!=title||v.value!=value){
+        if(v.card!=card || v.title!=title || v.value.empty()!=value.empty())beginTransition(o);
         v.card=card;
         v.title=title;v.value=value;o.screen_cache={};o.frame_dirty=true;
     }

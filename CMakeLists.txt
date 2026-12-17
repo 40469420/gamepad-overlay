@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(gamepad-overlay VERSION 1.5.0 LANGUAGES C CXX)
-set(GAMEPAD_OVERLAY_PRERELEASE "-alpha")
+set(GAMEPAD_OVERLAY_PRERELEASE "")
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Gamepad Overlay requires 64-bit Windows.")
@@ -46,7 +46,17 @@ if(MSVC)
   set_property(TARGET gamepad-overlay PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
   target_compile_options(gamepad-overlay PRIVATE /utf-8)
 endif()
-target_link_libraries(gamepad-overlay PRIVATE SDL3::SDL3-static ${libobs_target} gdiplus xinput winhttp advapi32 shell32 windowsapp shlwapi comdlg32)
+target_link_libraries(gamepad-overlay PRIVATE SDL3::SDL3-static ${libobs_target} gdiplus xinput winhttp advapi32 shell32 windowsapp shlwapi comdlg32 ws2_32 bcrypt crypt32)
+# Optional portable companion for the gaming PC. No OBS runtime required.
+add_executable(gamepad-sender WIN32 src/sender.cpp)
+target_compile_features(gamepad-sender PRIVATE cxx_std_17)
+target_compile_definitions(gamepad-sender PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_link_libraries(gamepad-sender PRIVATE SDL3::SDL3-static xinput ws2_32 bcrypt crypt32 advapi32 user32 gdi32)
+if(MSVC)
+  set_property(TARGET gamepad-sender PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  target_compile_options(gamepad-sender PRIVATE /utf-8)
+endif()
+
 install(TARGETS gamepad-overlay RUNTIME DESTINATION obs-plugins/64bit
         LIBRARY DESTINATION obs-plugins/64bit)
 install(DIRECTORY data/ DESTINATION data)

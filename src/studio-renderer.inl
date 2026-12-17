@@ -1,5 +1,36 @@
-#include "studio-shader.inl"
 #include "studio-mesh.inl"
+
+// File-backed effects belong to the OBS graphics context. OBS caches them
+// by path, so all sources and subsequent renderer switches share the programs.
+// No texture, simulation or vertex data is shared between sources.
+static gs_effect_t *studioEffect(const char *name){
+    char *path=obs_module_file(name);
+    if(!path)return nullptr;
+    char *errors=nullptr;
+    auto *fx=gs_effect_create_from_file(path,&errors);
+    bfree(path);
+    if(errors){blog(LOG_WARNING,"[gamepad-overlay] %s",errors);bfree(errors);}
+    return fx;
+}
+static void warmStudioEffects(){
+    obs_enter_graphics();
+    if(gs_get_context() && gs_get_device_type()==GS_DEVICE_DIRECT3D_11){
+        // Build the two CPU meshes during shader compilation. Neither the
+        // source worker nor OBS's render loop has to stop to tessellate.
+        std::thread models;
+        try{
+            models=std::thread([]{
+                try{stockModel(false);stockModel(true);}
+                catch(...){/* Retry on demand if preloading failed. */}
+            });
+        }catch(...){/* The on-demand path also handles unavailable threads. */}
+        for(auto name:{"studio.effect","fluid.effect"})
+            if(auto *effect=studioEffect(name))gs_effect_destroy(effect);
+        if(models.joinable())models.join();
+    }
+    obs_leave_graphics();
+}
+
 
 // A small panorama and its prefiltered copy share one texture. The local
 // file is decoded on settings changes, never during frame composition.
@@ -43,14 +74,15 @@ struct StudioFrame {
     Point tilt, light;
     double time{};
     Color accent;
-    float down[4]{},travel[4]{},lt{},rt{},metal{};
-    bool lcd{},deep{};
+    float down[4]{},travel[4]{},direction[4]{},lt{},rt{},lb{},rb{},metal{},stickL{},stickR{};
+    bool lcd{},deep{},originalPad{};
 };
 
 // All gs_* calls here run on the OBS graphics thread. The worker publishes a
 // matching immutable model and parameters in the same transaction as its image.
 struct StudioRenderer {
-    bool tried{},failed{};
+    bool tried{},failed{},resolved{};
+    uint64_t resolvedSerial{};
     gs_effect_t *fluid{},*surface{};
     gs_texture_t *normals{},*panorama{};
     std::shared_ptr<const StudioSky> currentSky;
@@ -70,7 +102,7 @@ struct StudioRenderer {
         if(back)gs_texrender_destroy(std::exchange(back,nullptr));
         if(surface)gs_effect_destroy(std::exchange(surface,nullptr));
         if(fluid)gs_effect_destroy(std::exchange(fluid,nullptr));
-        model.reset();last=-1;grid=0;
+        model.reset();last=-1;grid=0;resolved=false;
     }
     bool fallback(){
         failed=true;release();
@@ -81,14 +113,8 @@ struct StudioRenderer {
         if(tried)return !failed;
         tried=true;
         if(gs_get_device_type()!=GS_DEVICE_DIRECT3D_11)return fallback();
-        auto compile=[](const char *text,const char *name){
-            char *errors=nullptr;
-            auto *result=gs_effect_create(text,name,&errors);
-            if(errors){blog(LOG_WARNING,"[gamepad-overlay] %s",errors);bfree(errors);}
-            return result;
-        };
-        surface=compile(studioProgram,"studio.effect");
-        fluid=compile(fluidProgram,"liquids.effect");
+        surface=studioEffect("studio.effect");
+        fluid=studioEffect("fluid.effect");
         front=gs_texrender_create(GS_RGBA16F,GS_ZS_NONE);
         back=gs_texrender_create(GS_RGBA16F,GS_ZS_NONE);
         return (fluid && surface && front && back) || fallback();
@@ -118,12 +144,20 @@ struct StudioRenderer {
             if(!normals)return false;
         }
         if(!mesh && f.cfg.mode==2){
-            gs_render_start(true);
-            for(auto &v:model->triangles){
-                gs_texcoord(v.u,v.v,0);
-                gs_vertex3f(v.x,v.y,v.z);
+            // Upload the complete body in one allocation per vertex stream.
+            auto *vb=gs_vbdata_create();
+            vb->num=model->triangles.size();
+            vb->points=static_cast<vec3*>(bmalloc(sizeof(vec3)*vb->num));
+            vb->num_tex=1;
+            vb->tvarray=static_cast<gs_tvertarray*>(bzalloc(sizeof(gs_tvertarray)));
+            auto *uv=static_cast<float*>(bmalloc(2*sizeof(float)*vb->num));
+            vb->tvarray[0]={2,uv};
+            for(size_t i=0;i<vb->num;++i){
+                const auto &v=model->triangles[i];
+                vec3_set(vb->points+i,v.x,v.y,v.z);
+                uv[2*i]=v.u;uv[2*i+1]=v.v;
             }
-            mesh=gs_render_save();
+            mesh=gs_vertexbuffer_create(vb,0);
             if(!mesh)return false;
         }
         return true;
@@ -172,7 +206,7 @@ struct StudioRenderer {
                 set(fluid,j?"driveR":"driveL",p.x,p.y,dx,dy);
             }
             float rate=std::min(1.17f,float(grid*1.4/hz));
-            set(fluid,"dynamics",rate,rate,1,1);
+            set(fluid,"dynamics",rate,rate,f.cfg.impulse,f.cfg.damping);
             set(fluid,"basin",float(styles[0]),float(styles[1]),2.f/grid,float(1./hz));
             while(gs_effect_loop(fluid,"Draw"))gs_draw_sprite(src,0,2*grid,grid);
             gs_texrender_end(back);
@@ -180,8 +214,18 @@ struct StudioRenderer {
         }
         return true;
     }
-    bool draw(const StudioFrame &f,gs_texture_t *image,float alpha,float drift){
+    void present(float alpha){
+        auto *texture=gs_texrender_get_texture(supersample);
+        sampler(surface,"image",texture);
+        set(surface,"lens",0,0,0,alpha);
+        while(gs_effect_loop(surface,"Resolve"))gs_draw_sprite(texture,0,width,height);
+    }
+    bool draw(const StudioFrame &f,gs_texture_t *image,float alpha,float drift,uint64_t serial){
         if(!f.cfg.mode || !f.model || !init())return false;
+        // Program and preview can draw the same completed image repeatedly.
+        // Reuse the offscreen mesh only until the worker publishes a change.
+        if(resolved && serial==resolvedSerial){present(alpha);return true;}
+        resolved=false;
         if(!prepare(f))return fallback();
         auto cull=gs_get_cull_mode();
         gs_set_cull_mode(GS_NEITHER);
@@ -203,15 +247,21 @@ struct StudioRenderer {
         }
         float x=f.tilt.x+(spatial?s.yaw:0),y=f.tilt.y+(spatial?s.pitch:0);
         x=std::clamp(x,-1.25f,1.25f);y=std::clamp(y,-1.25f,1.25f);
-        set(fx,"lens",x,y,spatial?1.f:0.f,alpha);
         set(fx,"finish",s.rough,s.reflection,s.grain,f.metal);
-        set(fx,"lamp",f.light.x,f.light.y,s.strength,s.shadows);
+        float cs=std::cos(s.azimuth),sn=std::sin(s.azimuth);
+        set(fx,"lamp",cs*f.light.x-sn*f.light.y,sn*f.light.x+cs*f.light.y,s.strength,s.shadows);
+        set(fx,"rig",std::tan(s.elevation),s.softness,s.rotation,std::cos(s.elevation));
+        set(fx,"directions",f.direction[0],f.direction[1],f.direction[2],f.direction[3]);
+        set(fx,"switches",f.lb,f.rb,f.stickL,f.stickR);
         set(fx,"lighting",s.bounce,ps?153.5f:f.deep?167.f:174.5f,ps?120.f:87.f,ps?67.5f:f.deep?57.f:49.5f);
         sampler(fx,"panorama",panorama?panorama:normals);
-        set(fx,"display",float(f.lcd),panorama?1.f:0.f);
+        set(fx,"display",float(f.lcd),panorama?1.f:0.f,float(f.originalPad));
         set(fx,"press",f.down[0],f.down[1],f.down[2],f.down[3]);
         set(fx,"travel",f.travel[0],f.travel[1],f.travel[2],f.travel[3]);
-        set(fx,"triggers",f.lt,f.rt,ps?623.f:589.f,ps?193.f:196.f);
+        auto *caps=model->caps;
+        set(fx,"capAB",caps[0].x,caps[0].y,caps[1].x,caps[1].y);
+        set(fx,"capXY",caps[2].x,caps[2].y,caps[3].x,caps[3].y);
+        set(fx,"triggers",f.lt,f.rt,ps?623.f:589.f,ps?27.5f:26.5f);
         auto color4=[&](const char *key,Color c){set(fx,key,c.GetR()/255.f,c.GetG()/255.f,c.GetB()/255.f,1);};
         color4("glow",f.accent);color4("sky",s.sky);
         set(fx,"scene",.5f/s.grid,1.f/s.grid,float(std::fmod(f.time,4096.)),spatial?.936f:1.f);
@@ -230,9 +280,14 @@ struct StudioRenderer {
                 vec4 zero;vec4_zero(&zero);
                 gs_clear(GS_CLEAR_COLOR,&zero,0,0);
                 gs_blend_state_push();
-                gs_enable_blending(false);
+                // Composite antialiased front pixels over the sidewalls.
+                // Preserve premultiplied coverage through the 2x downsample.
+                gs_enable_blending(true);
+                gs_blend_function_separate(GS_BLEND_SRCALPHA,GS_BLEND_INVSRCALPHA,
+                                           GS_BLEND_ONE,GS_BLEND_INVSRCALPHA);
             }
         }
+        set(fx,"lens",x,y,spatial?1.f:0.f,resolve?1.f:alpha);
         gs_matrix_push();
         gs_matrix_translate3f(0,drift,0);
         if(!spatial){
@@ -252,9 +307,9 @@ struct StudioRenderer {
         if(resolve){
             gs_blend_state_pop();
             gs_texrender_end(supersample);
-            auto *texture=gs_texrender_get_texture(supersample);
-            sampler(fx,"image",texture);
-            while(gs_effect_loop(fx,"Resolve"))gs_draw_sprite(texture,0,width,height);
+            resolved=true;
+            resolvedSerial=serial;
+            present(alpha);
         }
         gs_set_cull_mode(cull);
         return true;

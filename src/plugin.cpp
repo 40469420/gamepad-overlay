@@ -6,6 +6,7 @@
 #include <ctime>
 
 #include <graphics/vec4.h>
+#include <graphics/vec3.h>
 #include <windows.h>
 #include <objidl.h>
 #include <shlwapi.h>
@@ -104,7 +105,13 @@ constexpr bool gif_mode(long long mode) { return mode==1 || mode==6; }
 constexpr bool resinMaterial(long long id) { return id>=5 && id<=7; }
 #include "stream-options.inl"
 #include "studio-options.inl"
+#include "shell-map.inl"
 struct Settings {
+    ShellMap mapping;
+    int transition{};
+    float transitionSeconds=.32f;
+    bool customTrail[2]{};
+    Color trailTint[2];
     StudioSettings studio;
     StreamOptions stream;
     int padStyle{},capFinish{},lettering{},angle{},relief{100};
@@ -492,6 +499,7 @@ struct Overlay {
     std::shared_ptr<StudioSky> studioSky;
     std::string bakedConfig;
     StudioFrame completedStudio,visibleStudio;
+    uint64_t visibleSerial{};
     StreamView stream;
     bool watching{};
     std::mutex configLock;
@@ -500,17 +508,19 @@ struct Overlay {
     unsigned activeDevice=0;
     int fallbackSlot=-1;
     double probeDue=0;
-    // Only the single-owner customizer preview can reuse a baked shell across edits.
+    // The preview and program workers each own their own baked shell.
     bool previewOnly{};
     bool forceFrame{true};
     double nextFrame{};
     std::string bakedSkin;
     std::array<FxState,18> fxState{};
+    std::array<float,16> pressSpeed{};
     int demoButton{-1};
     float demoTime{};
     obs_source_t *source{};
     std::array<Sprite,11> caps;
-    Sprite screen_cache;
+    Sprite screen_cache,outgoing;
+    double transitionAt{};
     std::unique_ptr<Bitmap> layer_surface;
     GifPlayback boot_gif;
     std::unique_ptr<Image> panel_mark;
@@ -566,6 +576,7 @@ struct Overlay {
     bool completed_frame{}, hide_completed{}, hide_texture{}, texture_ready{};
     std::mutex work_mutex;
     std::condition_variable work_ready;
+    std::unique_ptr<obs_data_t,decltype(&obs_data_release)> pendingConfig{nullptr,obs_data_release};
     float pending_seconds{};
     bool stopping{};
     std::thread worker;
@@ -851,11 +862,11 @@ std::unique_ptr<Image> finish_artwork(Image &source, Image *skin, Color tint, bo
     }
     };
     const BYTE *carbon=settings && settings->material==1 ? carbon_finish().data() : nullptr;
-    if(carbon || inside)repair_center();
+    if(carbon || inside || skin)repair_center();
     Bitmap print(800, 512, PixelFormat32bppARGB);
     if (skin) {
         Graphics graphics(&print);
-        graphics.DrawImage(skin, Rect(-21, -47, 842, 559));
+        mapSkin(graphics,*skin,settings?settings->mapping:ShellMap{},true);
     }
     for (int y = 0; y < 512; ++y) {
         for (int x = 0; x < 800; ++x) {
@@ -970,7 +981,7 @@ std::unique_ptr<Image> finish_artwork(Image &source, Image *skin, Color tint, bo
                 }
             }
             if(settings && settings->angle)contour+=std::clamp(((x-400)+(y-230)-projection)*.022f,-14.f,14.f);
-            const float opacity = ink.GetA() / 255.f;
+            const float opacity = ink.GetA() / 255.f * (settings?settings->mapping.opacity*.01f:1.f);
             Color board(0,0,0,0);
             float shine=0;
             if (inside) {
@@ -1047,7 +1058,7 @@ std::unique_ptr<Image> finish_artwork(Image &source, Image *skin, Color tint, bo
             }
         }
     }
-    if(!carbon && !inside)repair_center();
+    if(!carbon && !inside && !skin)repair_center();
     if (settings)
         emboss_shell(*finished, *settings);
     if(settings && !settings->playstation && !settings->full_face_color)
@@ -1148,7 +1159,16 @@ void prepare_shell(ShellFX &fx, Image &source, const Settings &cfg,bool audience
             }
             if (!cfg.reactive && !audience && !cfg.internal_led && !cfg.reflections && !fx.gif.image) continue;
             const int u = (x-20)*800/760, v = (y-53)*512/467;
-            const float tone = (.21f*pixel[2]+.72f*pixel[1]+.07f*pixel[0])/255.f;
+            auto luminance=[](const BYTE *p){return (.21f*p[2]+.72f*p[1]+.07f*p[0])/255.f;};
+            float tone=luminance(pixel);
+            // Match finish_artwork's repaired shell under the Xbox LCD. The
+            // original share legend must not punch through an animated print.
+            if(!cfg.playstation && cfg.lcd_enabled && u>364 && u<436 && v>163 && v<230){
+                auto row=raw.data()+y*width*4;
+                float left=luminance(row+366*4),right=luminance(row+434*4);
+                float strength=std::min({1.f,(u-364)/9.f,(436-u)/9.f,(v-163)/9.f,(230-v)/9.f});
+                tone+=(left+(right-left)*(u-364)/72.f-tone)*strength;
+            }
             float mask = shell_coverage(cfg.playstation,u,v) * std::clamp((tone-.15f)/.23f,0.f,1.f);
             if (!cfg.playstation && cfg.grips && v>140) {
                 const float down = float(v-145);
@@ -1160,7 +1180,7 @@ void prepare_shell(ShellFX &fx, Image &source, const Settings &cfg,bool audience
                 int band=384+int(((u-400)*cfg.lx+(v-230)*cfg.ly)*.5f);
                 fx.stripes[std::clamp(band,0,767)].push_back({off,BYTE(mask*pixel[3]),0});
             }
-            if (fx.gif.image) fx.print.push_back({off,BYTE(mask*224),BYTE(tone*255)});
+            if (fx.gif.image) fx.print.push_back({off,BYTE(mask*224*(cfg.mapping.opacity*.01f)),BYTE(tone*255)});
             if (cfg.internal_led) {
                 const float side=float(std::min(u,799-u));
                 const float d=std::min({std::hypot(side-106.f,v-226.f),std::hypot(side-208.f,v-54.f),
@@ -1195,7 +1215,7 @@ void apply_shell(Graphics &g, Overlay &o) {
             Graphics painter(&film);
             painter.Clear(Color(0,0,0,0));
             painter.SetInterpolationMode(InterpolationModeBilinear);
-            painter.DrawImage(fx.gif.image.get(),Rect(0,0,width,height));
+            mapSkin(painter,*fx.gif.image,o.settings.mapping,false);
             fx.refresh = false;
         }
         for (auto p : fx.print) {
@@ -1275,13 +1295,15 @@ void apply_shell(Graphics &g, Overlay &o) {
     }
 }
 
+#include "panel-transition.inl"
 #include "well-tick.inl"
 #include "button-render.inl"
 bool sameFinish(const Settings &a,const Settings &b){
     if(a.floating!=b.floating || a.playstation!=b.playstation)return false;
     if(a.floating)return true;
+    if(!(a.mapping==b.mapping))return false;
     if(a.stream.enabled!=b.stream.enabled || a.stream.chat!=b.stream.chat || a.stream.points!=b.stream.points)return false;
-    if(a.angle!=b.angle || a.relief!=b.relief || a.reflections!=b.reflections ||
+    if(a.deep_notch!=b.deep_notch || a.angle!=b.angle || a.relief!=b.relief || a.reflections!=b.reflections ||
        a.capFinish!=b.capFinish || a.lettering!=b.lettering || a.partTint!=b.partTint ||
        a.padStyle!=b.padStyle || a.bumper.GetValue()!=b.bumper.GetValue() ||
        a.triggerColor.GetValue()!=b.triggerColor.GetValue() || a.direction.GetValue()!=b.direction.GetValue() ||
@@ -1319,10 +1341,15 @@ void applyConfig(void *data, obs_data_t *values) {
         if(auto *json=obs_data_get_json(copy))config=json;
         obs_data_release(copy);
         if(!config.empty() && config==overlay.bakedConfig &&
-           overlay.settings.playstation==pads110::isPS(values) &&
-           bool(overlay.settings.studio.mode)==bool(settings.studio.mode) &&
-           (!settings.studio.mode || overlay.studioModel)){
+           overlay.settings.playstation==pads110::isPS(values)){
+            bool studio=settings.studio.mode && !overlay.settings.floating;
+            auto mesh=studio?stockModel(overlay.settings.playstation):nullptr;
+            auto sky=studio?studioEnvironment(obs_data_get_string(values,"studio_map"),overlay.studioSky):nullptr;
             std::lock_guard lock(overlay.mutex);
+            if(overlay.settings.studio.mode!=settings.studio.mode)overlay.frame_dirty=true;
+            overlay.studioModel=std::move(mesh);
+            overlay.studioSky=std::move(sky);
+            overlay.studioRequested=studio;
             for(int side=0;side<2;side++){
                 if(overlay.settings.well_style[side]==settings.well_style[side])continue;
                 overlay.scenes[side]={};
@@ -1332,6 +1359,7 @@ void applyConfig(void *data, obs_data_t *values) {
                 overlay.settings.well_style[side]=settings.well_style[side];
                 overlay.frame_dirty=true;
             }
+            if(overlay.settings.studio.mode!=settings.studio.mode)overlay.pressSpeed={};
             overlay.settings.studio=settings.studio;
             overlay.forceFrame=overlay.transformDirty=true;
             overlay.nextFrame=0;
@@ -1407,6 +1435,8 @@ void applyConfig(void *data, obs_data_t *values) {
     settings.grips = obs_data_get_bool(values, "xbox_grips");
     settings.grip_color = color(obs_data_get_int(values, "grip_color"));
     settings.lcd_enabled = obs_data_get_bool(values, "lcd_enabled");
+    settings.transition=int(std::clamp(obs_data_get_int(values,"lcd_transition"),0LL,4LL));
+    settings.transitionSeconds=std::clamp(obs_data_get_int(values,"lcd_transition_ms"),100LL,1500LL)*.001f;
     settings.deep_notch = obs_data_get_int(values, "xbox_notch") == 75;
     const auto lcd_mode = obs_data_get_int(values, "lcd_mode");
     settings.lcd_mode = lcd_mode >= 1 && lcd_mode <= stack_mode ? int(lcd_mode) : 0;
@@ -1442,6 +1472,11 @@ void applyConfig(void *data, obs_data_t *values) {
     const auto finish = std::clamp(obs_data_get_int(values, "finish"), 0LL, 6LL);
     settings.shell = color(finish == 0 ? obs_data_get_int(values, "shell") : finishes[finish]);
     settings.accent = color(obs_data_get_int(values, "accent"));
+    settings.mapping=readMap(values);
+    for(int side=0;side<2;++side){
+        settings.customTrail[side]=obs_data_get_bool(values,side?"well_right_custom":"well_left_custom");
+        settings.trailTint[side]=color(obs_data_get_int(values,side?"well_right_color":"well_left_color"));
+    }
     settings.full_face_color = obs_data_get_int(values, "face_color_style") == 1;
     settings.custom_face_colors = obs_data_get_bool(values, "custom_face_colors");
     for (size_t i = 0; i < settings.face_colors.size(); ++i) {
@@ -1521,8 +1556,10 @@ void applyConfig(void *data, obs_data_t *values) {
         }
     }
     ShellFX fx;
-    const char *path = (settings.floating || !obs_data_get_bool(values,"skin_enabled")) ? "" : obs_data_get_string(values, "skin");
-    const bool reuse=overlay.previewOnly && (settings.floating || overlay.artwork) &&
+    const char *path = (settings.floating || !settings.mapping.opacity || !obs_data_get_bool(values,"skin_enabled")) ? "" : obs_data_get_string(values, "skin");
+    // A user-provided skin may have changed on disk since the last Apply.
+    const bool reuse=(overlay.previewOnly || !*path) && (settings.floating || overlay.artwork) &&
+        (overlay.previewOnly || !settings.studio.mode || overlay.studioModel) &&
         overlay.bakedSkin==path && sameFinish(settings,overlay.settings);
     std::unique_ptr<Bitmap> scaled_artwork;
     if(!reuse){
@@ -1581,7 +1618,7 @@ void applyConfig(void *data, obs_data_t *values) {
     }
     if(artwork && settings.studio.mode && !overlay.previewOnly){
         model=overlay.studioModel;
-        if(!model || model->ps!=settings.playstation)model=buildStudioModel(*artwork,settings.playstation);
+        if(!model || model->ps!=settings.playstation)model=stockModel(settings.playstation,artwork.get());
         environment=studioEnvironment(obs_data_get_string(values,"studio_map"),overlay.studioSky);
     }
     const bool audience=overlay.previewOnly || (settings.stream.enabled && (settings.stream.chat||settings.stream.points));
@@ -1602,6 +1639,10 @@ void applyConfig(void *data, obs_data_t *values) {
     }
     }
     std::lock_guard lock(overlay.mutex);
+    if(reuse && settings.studio.mode && !settings.floating && !overlay.previewOnly){
+        model=overlay.studioModel;
+        environment=studioEnvironment(obs_data_get_string(values,"studio_map"),overlay.studioSky);
+    }
     if (settings.floating && !overlay.settings.floating) {
         overlay.water={};
         overlay.well_flow={};
@@ -1609,7 +1650,7 @@ void applyConfig(void *data, obs_data_t *values) {
     for(int i:fxKeys)if(settings.fx[i].style!=overlay.settings.fx[i].style || settings.slot!=overlay.settings.slot)
         overlay.fxState[i]={};
     if (overlay.settings.slot != settings.slot) {
-        overlay.fallbackSlot=-1;overlay.probeDue=0;overlay.activeDevice=0;
+        overlay.fallbackSlot=-1;overlay.probeDue=0;overlay.activeDevice=0;overlay.lastMotion={};
         overlay.pad = {};
         overlay.connected = false;
 
@@ -1681,6 +1722,7 @@ void applyConfig(void *data, obs_data_t *values) {
     overlay.battery_due = 0;
     if (!settings.stick_tilt) overlay.tilt={};
     if (!settings.press_travel) overlay.travel={};
+    if(!settings.press_travel || settings.studio.mode!=overlay.settings.studio.mode)overlay.pressSpeed={};
     overlay.rest=overlay.drift=0;
     overlay.opacity=1;
     if (!settings.heatmap || overlay.settings.slot!=settings.slot) overlay.heat.fill(0);
@@ -1692,10 +1734,19 @@ void applyConfig(void *data, obs_data_t *values) {
     overlay.studioSky=std::move(environment);
     overlay.bakedConfig=std::move(config);
     overlay.studioRequested=settings.studio.mode && !settings.floating && !overlay.previewOnly;
+    const auto &old=overlay.settings;
+    bool sameGlass=old.lcd_enabled && settings.lcd_enabled && old.playstation==settings.playstation &&
+        old.deep_notch==settings.deep_notch && old.floating==settings.floating;
+    bool different=old.lcd_mode!=settings.lcd_mode || old.lcd_path!=settings.lcd_path ||
+        old.lcd_text!=settings.lcd_text || old.panel.order!=settings.panel.order;
+    for(int i=0;i<lcd_count;++i)
+        different|=old.panel.layers[i].visible!=settings.panel.layers[i].visible;
     overlay.settings = std::move(settings);
+    if(!sameGlass || !overlay.settings.transition)overlay.outgoing={};
+    else if(different)beginTransition(overlay);
     overlay.icons = std::move(icons);
     if(!reuse){
-    if(overlay.previewOnly)overlay.bakedSkin=path;
+    overlay.bakedSkin=path;
     fx.gif.started = overlay.time;
     overlay.fx = std::move(fx);
     if (artwork) skin.reset();
@@ -1724,6 +1775,19 @@ void update(void *data, obs_data_t *values){
         obs_data_apply(o.inputConfig.get(),values);
     }
     applyConfig(data,values);
+}
+// OBS can invoke update on the video thread. Take a snapshot there and let
+// the source worker coalesce slider edits and decode assets off that thread.
+void queueConfig(void *data,obs_data_t *values){
+    auto &o=*static_cast<Overlay*>(data);
+    decltype(o.pendingConfig) copy(obs_data_create(),obs_data_release);
+    if(!copy)return;
+    obs_data_apply(copy.get(),values);
+    {
+        std::lock_guard guard(o.work_mutex);
+        o.pendingConfig.swap(copy);
+    }
+    o.work_ready.notify_one();
 }
 void syncLayout(Overlay &o){
     if(o.inputRevision.load()==pads110::revision.load())return;
@@ -2034,7 +2098,7 @@ void behavior(Overlay &o,const XINPUT_GAMEPAD &pad,float dt) {
         const float wave=idle*1.5707963f;
         if (cfg.idle_style==1) alpha*=.84f+.16f*std::cos(wave);
         const float drift=cfg.idle_style==2 ? std::sin(wave)*5*std::min(idle,1.f) : 0;
-        bool changed=BYTE(o.opacity*255)!=BYTE(alpha*255) || std::round(o.drift)!=std::round(drift);
+        bool changed=BYTE(o.opacity*255)!=BYTE(alpha*255) || std::abs(o.drift-drift)>.0001f;
         if(o.fadeEffect)o.transformDirty|=changed;
         else o.frame_dirty|=changed;
         o.frame_dirty|=(o.opacity==0)!=(alpha==0);
@@ -2044,7 +2108,19 @@ void behavior(Overlay &o,const XINPUT_GAMEPAD &pad,float dt) {
         for (unsigned i=0;i<16;++i) {
             const bool held=(pad.wButtons & (1u<<i))!=0;
             float &v=o.travel[i];
-            const float next=std::clamp(v+dt*(held?1000.f:-720.f)/cfg.press_response,0.f,1.f);
+            float next;
+            if(o.useStudio && cfg.studio.mode==2){
+                // Analytic critically damped return. A reversal mid-press keeps
+                // its velocity, and frame stalls cannot overshoot the stop.
+                auto &speed=o.pressSpeed[i];
+                float goal=held?1.f:0.f;
+                if(goal==v && !speed)continue;
+                float w=(held?5800.f:4400.f)/cfg.press_response, d=v-goal;
+                float k=speed+w*d,decay=std::exp(-w*dt);
+                speed=(speed-w*k*dt)*decay;
+                next=std::clamp(goal+(d+k*dt)*decay,0.f,1.f);
+                if(std::abs(next-goal)<.001f && std::abs(speed)<.15f){next=goal;speed=0;}
+            }else next=std::clamp(v+dt*(held?1000.f:-720.f)/cfg.press_response,0.f,1.f);
             o.frame_dirty |= next!=v;
             v=next;
         }
@@ -2057,7 +2133,7 @@ void behavior(Overlay &o,const XINPUT_GAMEPAD &pad,float dt) {
             const float goal=(.65f*axis(left)+.35f*axis(right))*cfg.tilt_amount*.01f;
             const float next=std::abs(goal-v)<.001f ? goal : v+(goal-v)*follow;
             if(cfg.reflections && !cfg.floating)o.frame_dirty|=next!=v;
-            if(o.source)o.transformDirty|=next!=v;
+            if(o.source || o.previewOnly)o.transformDirty|=next!=v;
             else o.frame_dirty|=next!=v;
             v=next;
         };
@@ -2152,12 +2228,18 @@ StudioFrame snapshotStudio(const Overlay &o){
     f.light={-cfg.lx*.707107f,-cfg.ly*.707107f};
     f.metal=(cfg.material==2 || cfg.material==8)?.85f:.04f;
     f.accent=cfg.glow.GetA()?cfg.glow:cfg.accent;
-    f.lcd=cfg.lcd_enabled;f.deep=cfg.deep_notch;
-    f.lt=o.pad.bLeftTrigger/255.f;f.rt=o.pad.bRightTrigger/255.f;
+    f.lcd=cfg.lcd_enabled;f.deep=cfg.deep_notch;f.originalPad=!cfg.padStyle;
+    auto depth=[&](int id){
+        if(cfg.fx[id].style)return fxDepth(o,id);
+        if(!cfg.press_travel)return 0.f;
+        float t=id<16?o.travel[id]:(id==16?o.pad.bLeftTrigger:o.pad.bRightTrigger)/255.f;
+        return t*cfg.press_depth*.01f;
+    };
+    f.lt=depth(16);f.rt=depth(17);f.lb=depth(8);f.rb=depth(9);
+    f.stickL=depth(6);f.stickR=depth(7);
     for(int i=0;i<4;i++){
         f.down[i]=(o.pad.wButtons & cap_masks[i])?1.f:0.f;
-        float t=o.travel[12+i];
-        f.travel[i]=cfg.press_travel?t*t*(3-2*t)*cfg.press_depth*.01f:0;
+        f.travel[i]=depth(12+i);f.direction[i]=depth(i);
     }
     for(int i=0;i<2;i++){
         Point p=stick_center(cfg.playstation,i);
@@ -2195,10 +2277,22 @@ void advance_overlay(Overlay &overlay, float seconds) {
             overlay.fallbackSlot=slot;
         }
     }
-    if(motion.count)overlay.lastMotion=motion.frames[motion.count-1].stamp;
-    unsigned identity=device.instance?device.instance:connected?0x80000000u+unsigned(slot):0;
+    if(motion.count){
+        const auto latest=motion.frames[motion.count-1].stamp;
+        // Do not connect an old trail to the new position after a hidden scene.
+        if(latest-overlay.lastMotion>std::chrono::milliseconds(250)){
+            motion.count=0;
+            for(auto &trail:overlay.trails)trail.clear();
+            overlay.trail_visible_until={};
+            overlay.frame_dirty=true;
+        }
+        overlay.lastMotion=latest;
+    }
+    unsigned identity=!connected?0:device.instance?device.instance:0x80000000u+unsigned(slot);
     if(identity!=overlay.activeDevice){
         motion.count=0;
+        overlay.lastMotion=connected?pads110::Clock::now():pads110::Clock::time_point{};
+        overlay.scenes={};
         overlay.activeDevice=identity;
         overlay.presses.clear();
         for(int i:fxKeys)overlay.fxState[i]={};
@@ -2207,7 +2301,7 @@ void advance_overlay(Overlay &overlay, float seconds) {
         overlay.forceFrame=overlay.frame_dirty=true;
         overlay.stick_layers={};overlay.water={};overlay.well_flow={};overlay.void_animation={};
         for(auto &trail:overlay.trails)trail.clear();
-        overlay.trail_visible_until={};overlay.travel={};overlay.heat={};overlay.tilt={};
+        overlay.trail_visible_until={};overlay.travel={};overlay.pressSpeed={};overlay.heat={};overlay.tilt={};
     }
     auto pad = connected ? state.Gamepad : XINPUT_GAMEPAD{};
     if(overlay.demoTime>0){
@@ -2260,6 +2354,8 @@ void advance_overlay(Overlay &overlay, float seconds) {
                         }
                     }
                 }
+                if(next.title!=overlay.track.title || next.artist!=overlay.track.artist)
+                    beginTransition(overlay);
                 overlay.screen_cache={};
                 overlay.track=std::move(next);
                 overlay.frame_dirty=true;
@@ -2270,6 +2366,7 @@ void advance_overlay(Overlay &overlay, float seconds) {
     overlay.pad = pad;
     const double previous_time = overlay.time;
     overlay.time += seconds;
+    advanceTransition(overlay);
     auto &view=overlay.stream;
     const auto &tw=overlay.settings.stream;
     if((overlay.previewOnly && widgetPreviewUntil.load()>GetTickCount64()) || !view.feed.empty() || tw.enabled || tw.widgets[4] || view.effect || !view.value.empty() || (overlay.previewOnly && sampleStream.load())){
@@ -2837,6 +2934,7 @@ void draw_well_effect(Graphics &g, const Overlay &overlay, size_t index, Point c
 }
 
 Color trail_color(const Settings &settings, size_t index) {
+    if(settings.customTrail[index])return settings.trailTint[index];
     return settings.well_style[index] == 8 ? Color(255, 109, 255, 154) : settings.accent;
 }
 
@@ -2965,7 +3063,7 @@ void draw_stick_layers(Graphics &g, const Overlay &overlay, size_t index, Point 
     }
     if (enabled[rim_impact]) {
         const auto &rim = overlay.settings.rim[index];
-        const Color tint = rim.trail_color ? overlay.settings.accent : rim.tint;
+        const Color tint = rim.trail_color ? (overlay.settings.customTrail[index]?overlay.settings.trailTint[index]:overlay.settings.accent) : rim.tint;
         const auto arc = [&](const RectF &box, float start, float sweep, float opacity, float age,
                              float scale = 1.f) {
             const float mix = rim.two_tone ? age : 0.f;
@@ -3537,6 +3635,7 @@ void draw_lcd(Graphics &g, Overlay &overlay) {
                                Color(86,3,6,10),Color(68,222,237,255));
     Pen glassLip(&bevel,2.f);
     g.DrawPath(&glassLip,&glass);
+    revealPanel(g,overlay,screen);
     g.Restore(saved);
     Pen inner(Color(52, 91, 99, 112), 1.f);
     g.DrawPath(&inner, &glass);
@@ -3626,9 +3725,18 @@ void floating_symbol(Graphics &g,const Overlay &o,GraphicsPath &shape,WORD mask,
 }
 
 void paint_display(Graphics &g,Overlay &o) {
+    // Show the previous frame unmodified until the first tick. Reblending
+    // through the curved glass mask twice would brighten its edge pixels.
+    if(o.outgoing.bitmap && o.outgoing.box.Width>1 && o.time<=o.transitionAt){
+        g.DrawImage(o.outgoing.bitmap.get(),o.outgoing.box);
+        return;
+    }
     const int mode=o.settings.lcd_mode;
     const auto &p=o.settings.panel;
-    if (p.uses(mode,2) && !o.settings.lcd_text.empty() && o.sleep_mix<1) { draw_lcd(g,o); return; }
+    if (p.uses(mode,2) && !o.settings.lcd_text.empty() && o.sleep_mix<1) {
+        if(!o.settings.transition){draw_lcd(g,o);return;}
+        o.screen_cache={};
+    }
     const bool audio=p.uses(mode,4) || (p.uses(mode,3) && o.settings.spotify_bars);
     const auto &song=o.track;
     if (o.screen_mode!=mode || (p.uses(mode,1) && o.screen_frame!=o.lcd_gif.frame) ||
@@ -4274,72 +4382,7 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         g.DrawPolygon(&rim, outline, static_cast<INT>(std::size(outline)));
     };
     if (ps) {
-        const std::array<Point, 16> directions[] = {
-            {{{191, 115},
-              {190, 125},
-              {185, 133},
-              {177, 140},
-              {167, 148},
-              {157, 140},
-              {149, 133},
-              {144, 125},
-              {143, 115},
-              {143, 105},
-              {148, 96},
-              {157, 90},
-              {167, 90},
-              {177, 90},
-              {186, 96},
-              {191, 105}}},
-            {{{190, 198},
-              {190, 208},
-              {186, 217},
-              {177, 223},
-              {167, 224},
-              {157, 223},
-              {148, 217},
-              {142, 208},
-              {143, 198},
-              {144, 188},
-              {149, 180},
-              {157, 173},
-              {167, 165},
-              {177, 173},
-              {185, 180},
-              {189, 189}}},
-            {{{158, 156},
-              {148, 166},
-              {142, 175},
-              {133, 179},
-              {123, 179},
-              {113, 180},
-              {104, 175},
-              {99, 166},
-              {99, 156},
-              {99, 146},
-              {104, 137},
-              {113, 132},
-              {123, 133},
-              {132, 134},
-              {142, 137},
-              {148, 146}}},
-            {{{234, 156},
-              {233, 166},
-              {229, 175},
-              {220, 179},
-              {210, 179},
-              {201, 178},
-              {191, 175},
-              {185, 166},
-              {176, 156},
-              {185, 146},
-              {192, 138},
-              {201, 134},
-              {210, 133},
-              {220, 132},
-              {229, 137},
-              {233, 146}}},
-        };
+        const auto &directions=sonyPadContours;
         highlight(directions[0], XINPUT_GAMEPAD_DPAD_UP);
         highlight(directions[1], XINPUT_GAMEPAD_DPAD_DOWN);
         highlight(directions[2], XINPUT_GAMEPAD_DPAD_LEFT);
@@ -4453,13 +4496,23 @@ void run_overlay_worker(Overlay &overlay) {
     try {
         for (;;) {
             float elapsed;
+            decltype(overlay.pendingConfig) changes(nullptr,obs_data_release);
             {
                 std::unique_lock lock(overlay.work_mutex);
-                overlay.work_ready.wait(lock, [&] { return overlay.stopping || overlay.pending_seconds > 0; });
+                overlay.work_ready.wait(lock, [&] { return overlay.stopping || overlay.pendingConfig || overlay.pending_seconds > 0; });
                 if (overlay.stopping)
                     return;
+                changes=std::move(overlay.pendingConfig);
                 elapsed = std::exchange(overlay.pending_seconds, 0.f);
             }
+            if(changes){
+                defaults(changes.get());
+                update(&overlay,changes.get());
+                std::lock_guard guard(overlay.work_mutex);
+                if(overlay.stopping)return;
+                elapsed+=std::exchange(overlay.pending_seconds,0.f);
+            }
+            if(elapsed<=0)continue;
             syncLayout(overlay);
             std::lock_guard lock(overlay.mutex);
             advance_overlay(overlay, elapsed);
@@ -4506,6 +4559,7 @@ void render(void *data, gs_effect_t *) {
     {
         std::unique_lock lock(overlay.completed_mutex, std::try_to_lock);
         if (lock && overlay.completed_frame) {
+            ++overlay.visibleSerial;
             overlay.visibleStudio=overlay.completedStudio;
             overlay.textureAlpha=overlay.completedAlpha;
             overlay.texture_tilt=overlay.completed_tilt;
@@ -4530,7 +4584,7 @@ void render(void *data, gs_effect_t *) {
     if (overlay.hide_texture || !overlay.texture_ready)
         return;
     if(overlay.visibleStudio.cfg.mode && overlay.studioReady){
-        if(overlay.gpu.draw(overlay.visibleStudio,overlay.texture,overlay.textureAlpha,overlay.texture_drift))return;
+        if(overlay.gpu.draw(overlay.visibleStudio,overlay.texture,overlay.textureAlpha,overlay.texture_drift,overlay.visibleSerial))return;
         overlay.studioReady=false;
     }
     auto *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
@@ -4559,6 +4613,7 @@ void defaults(obs_data_t *values) {
     for(auto key:{"part_bumper","part_trigger","part_pad","part_stick","part_menu"})
         obs_data_set_default_int(values,key,0x363231);
     obs_data_set_default_int(values,"lcd_mode",stack_mode);
+    obs_data_set_default_int(values,"lcd_transition_ms",320);
     tuneDefaults(values);
     fxDefaults(values);
     panel_defaults(values);
@@ -4601,6 +4656,8 @@ void defaults(obs_data_t *values) {
     }
     obs_data_set_default_int(values, "layout", 2);
     obs_data_set_default_bool(values,"skin_enabled",true);
+    for(auto &c:mapControls)obs_data_set_default_int(values,c.key,c.initial);
+    for(auto k:{"well_left_color","well_right_color"})obs_data_set_default_int(values,k,0xffd48d);
     obs_data_set_default_bool(values, "xbox_grips", false);
     obs_data_set_default_int(values, "grip_color", 0x282525);
     obs_data_set_default_bool(values, "lcd_enabled", true);
@@ -4641,7 +4698,13 @@ bool update_property_visibility(obs_properties_t *props, obs_property_t *, obs_d
     const bool customFx=obs_data_get_int(values,fxKey(selectedFx,fxFields[0]).c_str())!=0;
     for(int i:fxKeys)for(auto &f:fxFields)
         show("button_fx",fxKey(i,f).c_str(),selectedFx==i && (customFx || &f==fxFields));
-    show("appearance","skin_enabled",*obs_data_get_string(values,"skin")!=0);
+    bool hasSkin=*obs_data_get_string(values,"skin")!=0;
+    show("appearance","skin_enabled",hasSkin);
+    bool mapping=hasSkin && obs_data_get_bool(values,"skin_enabled") && !obs_data_get_bool(values,"float_layout");
+    show("appearance","skin_map",mapping);
+    for(auto &c:mapControls)show("appearance",c.key,mapping);
+    show("sticks","well_left_color",obs_data_get_bool(values,"well_left_custom"));
+    show("sticks","well_right_color",obs_data_get_bool(values,"well_right_custom"));
     show("sticks","ring_radius",obs_data_get_bool(values,"stick_deadzone_ring"));
     const auto renderer=obs_data_get_int(values,"studio_mode");
     show("activity","studio_profile",renderer!=0);
@@ -4737,6 +4800,8 @@ bool update_property_visibility(obs_properties_t *props, obs_property_t *, obs_d
     show("display","spotify_bars",has(3));
     show("display","visual_mix",has(4) || (has(3) && obs_data_get_bool(values,"spotify_bars")));
     show("display", "lcd_mode", lcd);
+    show("display","lcd_transition",lcd);
+    show("display","lcd_transition_ms",lcd && obs_data_get_int(values,"lcd_transition")!=0);
     show("display", "xbox_notch", lcd && xbox && !obs_data_get_bool(values,"float_layout"));
     for (const char *field : {"logo_gif", "logo_pan_x", "logo_pan_y"})
         show("display", field, obs_data_get_bool(values, "logo_lcd"));
@@ -4801,7 +4866,11 @@ obs_properties_t *customizer_fields() {
     obs_property_list_add_int(finish, "Matte Red", 5);
     obs_property_list_add_int(finish, "Matte Purple", 6);
     obs_properties_add_color(appearance, "shell", "Custom matte color");
-    obs_properties_add_color(sticks, "accent", "Stick trail color");
+    obs_properties_add_bool(sticks,"well_left_custom","Custom left trail color");
+    obs_properties_add_color(sticks,"well_left_color","Left trail color");
+    obs_properties_add_bool(sticks,"well_right_custom","Custom right trail color");
+    obs_properties_add_color(sticks,"well_right_color","Right trail color");
+    obs_properties_add_color(sticks, "accent", "Shared trail color");
     for (size_t i = 0; i < layer_count; ++i) {
         if (i != rim_impact)
             obs_properties_add_bool(sticks, layer_keys[i], layer_labels[i]);
@@ -4819,8 +4888,9 @@ obs_properties_t *customizer_fields() {
     obs_properties_add_bool(appearance, "custom_glow", "Use custom input glow");
     obs_properties_add_color(appearance, "glow_color", "Input glow color");
     obs_properties_add_bool(appearance,"skin_enabled","Show shell skin");
-    obs_properties_add_path(appearance, "skin", "Shell skin (800 x 520 PNG or GIF)", OBS_PATH_FILE,
+    obs_properties_add_path(appearance, "skin", "Shell skin (PNG or GIF)", OBS_PATH_FILE,
                             "Shell images (*.png *.gif)", nullptr);
+    mapProperties(appearance);
 
     auto *surface = obs_properties_add_list(appearance, "material", "Shell material", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
     obs_properties_add_int_slider(appearance,"mold_depth","Contour depth (%)",0,175,1);
@@ -4872,6 +4942,11 @@ obs_properties_t *customizer_fields() {
     obs_property_list_add_int(lcd_mode, "Spotify", 3);
     obs_property_list_add_int(lcd_mode, "Spotify + GIF", 6);
     obs_property_list_add_int(lcd_mode, "GIF", 1);
+    auto *transition=obs_properties_add_list(display,"lcd_transition","LCD transition",OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
+    int transitionId=0;
+    for(auto label:{"Off","Crossfade","Wipe right","Wipe up","Open from center"})
+        obs_property_list_add_int(transition,label,transitionId++);
+    obs_properties_add_int_slider(display,"lcd_transition_ms","Transition time (ms)",100,1500,10);
     panel_fields(display);
     obs_properties_add_int_slider(display,"gif_brightness","GIF brightness during Spotify playback (%)",0,100,1);
     obs_properties_add_bool(display,"spotify_bars","Spotify waveform from OBS audio");
@@ -5016,13 +5091,14 @@ bool obs_module_load() {
     source.get_name = name;
     source.create = create;
     source.destroy = destroy;
-    source.update = update;
+    source.update = queueConfig;
     source.get_defaults = defaults;
     source.get_properties = properties;
     source.video_tick = tick;
     source.video_render = render;
     source.get_width = get_width;
     source.get_height = get_height;
+    warmStudioEffects();
     obs_register_source(&source);
     pads110::start();
     start_update_check();
@@ -5031,6 +5107,7 @@ bool obs_module_load() {
 
 void obs_module_unload() {
     twitch::stop();
+    pads110::remoteInput::shutdown();
     pads110::stop();
     stop_update_check();
     GdiplusShutdown(gdiplus_token);
