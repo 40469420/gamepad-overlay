@@ -10,7 +10,7 @@ Show stick movement, trigger pulls and button presses directly in OBS Studio. Pi
 |:---:|:---:|
 | ![Satin White Xbox with Ink in Water stick wells and Bad Apple on the LCD](docs/satin.gif) | ![Pink PlayStation shell with moving koi and illuminated buttons](docs/sakura.gif) |
 
-Both previews use the plugin renderer with simulated input. The Xbox LCD plays Bad Apple, and the PlayStation LCD shows scrolling text.
+
 
 ## Get started
 
