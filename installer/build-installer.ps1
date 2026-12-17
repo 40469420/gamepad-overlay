@@ -18,6 +18,8 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     "/resource:$stagePath\data\obs-plugins\gamepad-overlay\lcd-xbox.png,lcd-xbox.png" `
     "/resource:$stagePath\data\obs-plugins\gamepad-overlay\lcd-ps.png,lcd-ps.png" `
     "/resource:$stagePath\data\obs-plugins\gamepad-overlay\LCD-ART.txt,LCD-ART.txt" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\LICENSE.txt,LICENSE.txt" `
+    "/resource:$stagePath\data\obs-plugins\gamepad-overlay\NOTICE.txt,NOTICE.txt" `
     "/resource:$stagePath\data\obs-plugins\gamepad-overlay\SDL-LICENSE.txt,SDL-LICENSE.txt" `
     "/resource:$stagePath\data\obs-plugins\gamepad-overlay\INTERIORS.txt,INTERIORS.txt" `
     "/resource:$stagePath\data\obs-plugins\gamepad-overlay\bad-apple.gif,bad-apple.gif" `

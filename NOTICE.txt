@@ -1,0 +1,18 @@
+Gamepad Overlay
+Copyright (C) 2026 Machixo
+
+The Gamepad Overlay software is free software. You can redistribute it
+and modify it under the GNU General Public License, version 3 only
+(SPDX-License-Identifier: GPL-3.0-only).
+
+This software is provided without any warranty, including the implied
+warranties of merchantability or fitness for a particular purpose.
+See the accompanying LICENSE.txt or the repository's LICENSE for details.
+
+The software license grants no permission to impersonate Machixo or
+to imply that Machixo endorses a modified build. Third-party materials
+remain subject to their respective terms.
+
+Official source and releases
+https://github.com/40469420/gamepad-overlay
+https://github.com/40469420/gamepad-overlay/releases

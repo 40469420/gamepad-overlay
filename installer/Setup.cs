@@ -21,6 +21,8 @@ internal static class Setup
         @"data\obs-plugins\gamepad-overlay\lcd-xbox.png",
         @"data\obs-plugins\gamepad-overlay\lcd-ps.png",
         @"data\obs-plugins\gamepad-overlay\LCD-ART.txt",
+        @"data\obs-plugins\gamepad-overlay\LICENSE.txt",
+        @"data\obs-plugins\gamepad-overlay\NOTICE.txt",
         @"data\obs-plugins\gamepad-overlay\SDL-LICENSE.txt",
         @"data\obs-plugins\gamepad-overlay\INTERIORS.txt",
         @"data\obs-plugins\gamepad-overlay\bad-apple.gif",
@@ -28,7 +30,7 @@ internal static class Setup
         @"data\obs-plugins\gamepad-overlay\fluid.effect",
         @"obs-plugins\64bit\gamepad-overlay.dll"
     };
-    private static readonly string[] Resources = { "xbox.png", "dualshock4.png", "xbox-inside.png", "ps-inside.png", "xbox-frost.png", "ps-frost.png", "lcd-obs.png", "lcd-xbox.png", "lcd-ps.png", "LCD-ART.txt", "SDL-LICENSE.txt", "INTERIORS.txt", "bad-apple.gif", "studio.effect", "fluid.effect", "gamepad-overlay.dll" };
+    private static readonly string[] Resources = { "xbox.png", "dualshock4.png", "xbox-inside.png", "ps-inside.png", "xbox-frost.png", "ps-frost.png", "lcd-obs.png", "lcd-xbox.png", "lcd-ps.png", "LCD-ART.txt", "LICENSE.txt", "NOTICE.txt", "SDL-LICENSE.txt", "INTERIORS.txt", "bad-apple.gif", "studio.effect", "fluid.effect", "gamepad-overlay.dll" };
 
     private const string ObsExecutable = @"bin\64bit\obs64.exe";
 

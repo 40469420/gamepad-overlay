@@ -60,5 +60,7 @@ endif()
 install(TARGETS gamepad-overlay RUNTIME DESTINATION obs-plugins/64bit
         LIBRARY DESTINATION obs-plugins/64bit)
 install(DIRECTORY data/ DESTINATION data)
+install(FILES LICENSE DESTINATION data/obs-plugins/gamepad-overlay RENAME LICENSE.txt)
+install(FILES NOTICE.txt DESTINATION data/obs-plugins/gamepad-overlay)
 
 
