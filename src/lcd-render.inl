@@ -13,29 +13,94 @@ void panel_text(Graphics &g,const wchar_t *s,RectF r,float h,Color c){
     format.SetFormatFlags(StringFormatFlagsNoWrap);
     g.DrawString(s,-1,&font,r,&format,&brush);
 }
+// Keep every mark centered by its visible outline. Symbol font fallback and
+// baseline differences are particularly noticeable on the small Xbox glass.
+void historyMark(Graphics &g,int key,bool ps,float x,float y,float size,Color ink){
+    const auto saved=g.Save();
+    g.TranslateTransform(x,y);
+    g.ScaleTransform(size,size);
+    Pen pen(ink,.075f);
+    pen.SetLineJoin(LineJoinRound);
+    pen.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
+    const auto line=[&](float a,float b,float c,float d){g.DrawLine(&pen,a,b,c,d);};
+    if(key<4){
+        constexpr float rotation[]={0,180,-90,90};
+        g.RotateTransform(rotation[key]);
+        pen.SetWidth(.092f);
+        line(0,.24f,0,-.23f);line(-.2f,-.03f,0,-.23f);line(.2f,-.03f,0,-.23f);
+    }else if(key==4){
+        for(float h:{-.18f,0.f,.18f})line(-.23f,h,.23f,h);
+    }else if(key==5 && ps){
+        line(-.23f,-.07f,-.14f,.09f);line(0,-.22f,0,.02f);line(.23f,-.07f,.14f,.09f);
+        line(-.08f,.21f,.08f,.21f);
+    }else if(key==5){
+        pen.SetWidth(.058f);
+        g.DrawRectangle(&pen,-.26f,-.21f,.34f,.28f);
+        SolidBrush bg(Color(255,21,25,33));
+        g.FillRectangle(&bg,-.08f,-.07f,.34f,.28f);
+        g.DrawRectangle(&pen,-.08f,-.07f,.34f,.28f);
+    }else if(ps && key>=12 && key<=15){
+        switch(key){
+        case 12:line(-.195f,-.195f,.195f,.195f);line(.195f,-.195f,-.195f,.195f);break;
+        case 13:g.DrawEllipse(&pen,-.238f,-.238f,.476f,.476f);break;
+        case 14:g.DrawRectangle(&pen,-.208f,-.208f,.416f,.416f);break;
+        case 15:{
+            PointF triangle[]={{0,-.257f},{.256f,.19f},{-.256f,.19f}};
+            g.DrawPolygon(&pen,triangle,3);break;
+        }}
+    }else{
+        const wchar_t *xbox[]={L"LS",L"RS",L"LB",L"RB",L"",L"",L"A",L"B",L"X",L"Y",L"LT",L"RT"};
+        const wchar_t *sony[]={L"L3",L"R3",L"L1",L"R1",L"",L"",L"",L"",L"",L"",L"L2",L"R2"};
+        const auto *s=(ps?sony:xbox)[key-6];
+        static const wchar_t familyName[]=L"Segoe UI";
+        FontFamily family(familyName);
+        GraphicsPath outline;
+        outline.AddString(s,-1,&family,FontStyleBold,64.f,PointF(0,0),StringFormat::GenericTypographic());
+        RectF b;outline.GetBounds(&b);
+        if(b.Width>0 && b.Height>0){
+            const float k=std::min(.72f/b.Width,(key>=12 && key<16?.52f:.42f)/b.Height);
+            Matrix m(k,0,0,k,-(b.X+b.Width*.5f)*k,-(b.Y+b.Height*.5f)*k);
+            outline.Transform(&m);
+            SolidBrush fill(ink);
+            g.FillPath(&fill,&outline);
+        }
+    }
+    g.Restore(saved);
+}
 void draw_inputs(Graphics &g,const Overlay &o,RectF r){
     const auto &cfg=o.settings;
-    const int n=cfg.panel.history_size;
-    const float pitch=(r.Width-8)/n,d=std::min(pitch-2,r.Height*.71f);
-    const float shift=pitch*std::pow(std::max(0.f,1-float(o.time-o.last_press)/.15f),3.f);
-    const wchar_t *xbox[]={L"\u2191",L"\u2193",L"\u2190",L"\u2192",L"Menu",L"View",L"LS",L"RS",L"LB",L"RB",L"",L"",L"A",L"B",L"X",L"Y",L"LT",L"RT"};
-    const wchar_t *sony[]={L"\u2191",L"\u2193",L"\u2190",L"\u2192",L"Opt",L"Share",L"L3",L"R3",L"L1",L"R1",L"",L"",L"\u00d7",L"\u25cb",L"\u25a1",L"\u25b3",L"L2",L"R2"};
-    int i=0;
-    for(auto it=o.presses.rbegin();it!=o.presses.rend() && i<=n;++it,++i){
-        const int key=*it;
-        const float x=r.GetRight()-4-pitch*(i+.5f)+shift,y=r.Y+r.Height*.5f;
-        const float age=1.f-.55f*i/n;
-        const bool face=key>=12&&key<16;
+    const int n=std::clamp(cfg.panel.history_size,3,10);
+    const int count=std::min(n,int(o.presses.size()));
+    if(!count)return;
+    const int rows=n>=8?2:1,cols=(n+rows-1)/rows;
+    const float pitch=std::min((r.Width-10)/cols,(r.Height-6)/rows);
+    const float d=pitch*.86f;
+    const float pulse=std::clamp(1.f-float(o.time-o.last_press)/.15f,0.f,1.f);
+    const auto save=g.Save();
+    g.SetClip(r,CombineModeIntersect);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    for(int j=0;j<count;++j){
+        const int age=count-1-j,key=o.presses[o.presses.size()-1-age];
+        if(key<0 || key>=18 || key==10 || key==11)continue;
+        const int row=j/cols,slots=std::min(cols,count-row*cols);
+        const float x=r.X+r.Width*.5f+pitch*(j%cols-(slots-1)*.5f);
+        const float y=r.Y+r.Height*.5f+pitch*(row-(count>cols?.5f:0.f));
+        const bool face=key>=12 && key<16;
         const Color base=face?cfg.face_colors[key-12]:cfg.lcd_color;
-        const Color c(BYTE(255*age),base.GetR(),base.GetG(),base.GetB());
-        const wchar_t *s=cfg.playstation?sony[key]:xbox[key];
+        const float fade=1.f-.30f*age/n;
+        const float diam=d*(age?1.f:1.f-.16f*pulse*pulse);
+        auto channel=[&](BYTE c){return BYTE(std::max(68,int(c))*fade);};
+        Color tint(255,channel(base.GetR()),channel(base.GetG()),channel(base.GetB()));
+        if(tint.GetR()+tint.GetG()+tint.GetB()<225)tint=Color(255,226,231,241);
         GraphicsPath cap;
-        lcd_outline(cap,{x-d/2,y-d/2,d,d},face?d*.49f:d*.24f);
-        SolidBrush pad(Color(BYTE(208*age),9,12,17));
-        Pen rim(c,1.f);
-        g.FillPath(&pad,&cap);g.DrawPath(&rim,&cap);
-        panel_text(g,s,{x-pitch/2,y-d*.65f,pitch,d*1.3f},d*std::min(.61f,1.36f/wcslen(s)),c);
+        lcd_outline(cap,{x-diam/2,y-diam/2,diam,diam},diam*(face?.49f:.235f));
+        SolidBrush pad(Color(249,18,22,30));
+        SolidBrush accent(Color(BYTE(age?16:42),tint.GetR(),tint.GetG(),tint.GetB()));
+        Pen rim(Color(BYTE(age?132:245),tint.GetR(),tint.GetG(),tint.GetB()),std::max(1.f,diam*.048f));
+        g.FillPath(&pad,&cap);g.FillPath(&accent,&cap);g.DrawPath(&rim,&cap);
+        historyMark(g,key,cfg.playstation,x,y,diam,tint);
     }
+    g.Restore(save);
 }
 void album_panel(Graphics &g,const Overlay &o,RectF glass,RectF safe){
     if(!o.cover){

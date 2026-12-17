@@ -59,7 +59,8 @@ void undoStep(bool forward){
     auto &to=forward?history:redo;
     if(from.empty()||candidate)return;
     to.push_back(std::move(draft));draft=std::move(from.back());from.pop_back();
-    changed();
+    selectedParts=0;
+    changed();refresh(false);
 }
 void changeColor(const std::string &key,DWORD rgb){
     if(key.empty() || rgb==CLR_INVALID)return;
@@ -83,7 +84,7 @@ void inspect(Data preset,const std::string &path){
 }
 void finishInspect(bool use){
     thumbnail.reset();
-    if(use && candidate){snapshot();draft=std::move(candidate);changed();}
+    if(use && candidate){snapshot();draft=std::move(candidate);selectedParts=0;changed();}
     else {candidate.reset();panelRefresh();}
 }
 void compare(bool pressed){

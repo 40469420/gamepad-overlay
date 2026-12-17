@@ -66,12 +66,26 @@ static const std::array<Point, 16> sonyPadContours[] = {
 };
 // The base mesh is calibrated to the front illustration. Derive the edge roll
 // from a distance transform of the unmodified artwork, never a tinted skin.
-struct StudioVertex {float x,y,z,u,v;};
+struct StudioVertex {
+    float x,y,z,u,v;
+    bool operator==(const StudioVertex &b)const{
+        return x==b.x && y==b.y && z==b.z && u==b.u && v==b.v;
+    }
+};
+struct StudioVertexHash {
+    size_t operator()(const StudioVertex &v)const{
+        size_t h=0;
+        for(float f:{v.x,v.y,v.z,v.u,v.v})h=h*16777619u^std::hash<float>{}(f);
+        return h;
+    }
+};
 struct StudioModel {
     bool ps;
     Point caps[4];
     std::vector<BYTE> normals;
-    std::vector<StudioVertex> triangles;
+    std::vector<StudioVertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<Point> outline;
 };
 
 std::shared_ptr<StudioModel> buildStudioModel(Image &source,bool ps){
@@ -124,9 +138,20 @@ std::shared_ptr<StudioModel> buildStudioModel(Image &source,bool ps){
             int u=int((x-20)/.95f),v=int((y-53)*512.f/467.f);
             mask=shell_coverage(ps,u,v,-1.f)*std::min(1.f,dist[i]/3);
         }
-        map[4*i+2]=byte(255*mask);map[4*i+3]=255;
+        // Store the first 16 pixels of shell distance for the shoulder
+        // indicator. A zero still means outside the static silhouette.
+        map[4*i+2]=byte(255*mask);map[4*i+3]=byte(dist[i]*16);
     }
-    auto &verts=model->triangles;
+    // Two points per column bound the silhouette for camera fitting.
+    for(int x=0;x<width;x+=6){
+        int top=0,bottom=height-1;
+        while(top<height && !dist[id(x,top)])++top;
+        if(top==height)continue;
+        while(bottom>top && !dist[id(x,bottom)])--bottom;
+        model->outline.push_back({float(x-400),float(top-260)});
+        model->outline.push_back({float(x-400),float(bottom-260)});
+    }
+    std::vector<StudioVertex> verts;
     verts.reserve(210000);
     auto vertex=[](float x,float y,float depth,int part,float u,float v){
         return StudioVertex{x,y,depth+256.f*part,u/width,v/height};
@@ -145,8 +170,8 @@ std::shared_ptr<StudioModel> buildStudioModel(Image &source,bool ps){
         float len=std::max(.1f,std::hypot(dx,dy));dx/=len;dy/=len;
         const float handle=std::clamp((p.y-178.f)/210.f,0.f,1.f);
         const float z0=z[id(a,b)];
-        const float rear=-56.f-15.f*handle-std::min(10.f,dist[id(a,b)]*.25f);
-        constexpr float offsets[]={1.2f,.05f,.35f,1.4f,4.8f,9.f};
+        const float rear=-53.f-29.f*handle-std::min(12.f,dist[id(a,b)]*.32f);
+        constexpr float offsets[]={.1f,-1.2f,-1.f,.8f,5.f,13.f};
         constexpr float fraction[]={0,.18f,.37f,.45f,.76f,1};
         float d=offsets[ring];
         if(ring==5)d*=std::max(0.f,1-dist[id(a,b)]/28.f);
@@ -210,18 +235,16 @@ std::shared_ptr<StudioModel> buildStudioModel(Image &source,bool ps){
             float x=cx+std::cos(angle)*r,y=cy+std::sin(angle)*r*.97f;
             return vertex(x,y,base+h,i+(wall?8:2),x,y);
         };
-        // OBS draws without a depth buffer. Complete the barrel before
-        // drawing any of the bevel or cap, even on a steeply tilted shell.
+        // The sleeve extends into the shell, even on a curved shoulder.
         for(int j=0;j<64;j++)
-            quad(ring(j,radius,0,true),ring(j+1,radius,0,true),ring(j+1,radius,8,true),ring(j,radius,8,true));
+            quad(ring(j,radius,-5,true),ring(j+1,radius,-5,true),ring(j+1,radius,8,true),ring(j,radius,8,true));
         for(int j=0;j<64;j++)
             quad(ring(j,radius,8),ring(j+1,radius,8),ring(j+1,radius-2,10),ring(j,radius-2,10));
         for(int j=0;j<64;j++)
             verts.insert(verts.end(),{ring(j,radius-2,10),ring(j+1,radius-2,10),ring(0,0,11)});
     }
     // The stock pad has a pivoted dish on Xbox and four separate keys on PS.
-    // Use the same outlines as the CPU highlights. Draw socket, wall, bevel,
-    // then face so each piece covers its back edge without a depth target.
+    // Match socket, wall, bevel and face to the CPU highlight outlines.
     for(int i=0;i<(ps?4:1);++i){
         const int count=ps?64:72,part=ps?13+i:17;
         Point contour[72]{},center{};
@@ -257,6 +280,36 @@ std::shared_ptr<StudioModel> buildStudioModel(Image &source,bool ps){
             quad(edge(j,1,top-2,0),edge(j+1,1,top-2,0),edge(j+1,rim,top,0),edge(j,rim,top,0));
             verts.insert(verts.end(),{edge(j,rim,top,0),edge(j+1,rim,top,0),edge(j,0,ps?6.5f:6.f,0)});
         }
+    }
+    // Triggers sit behind the bumper. Each section follows the top edge of
+    // the artwork. Keep the printed highlights registered as the hinge moves.
+    for(int side=0;side<2;++side){
+        const int cx=ps?(side?614:186):(side?573:223);
+        const int half=ps?46:55;
+        auto trigger=[&](int j,int k){
+            const float t=(j-20)*.05f;
+            const float x=cx+half*t;
+            int y=53;
+            while(y<105 && !dist[id(int(x),y)])++y;
+            const float taper=std::sqrt(std::max(0.f,1.f-t*t));
+            constexpr float dy[]={5,-4,-8,-10,-9,-4,7,18,5};
+            constexpr float depth[]={-18,-21,-27,-46,-62,-71,-74,-40,-18};
+            const float h=y+dy[k]*taper;
+            return vertex(x,h,-32+(depth[k]+32)*taper,28+side,x,y-2.f);
+        };
+        for(int j=0;j<40;++j)for(int k=0;k<8;++k)
+            quad(trigger(j,k),trigger(j+1,k),trigger(j+1,k+1),trigger(j,k+1));
+    }
+    // Weld only identical attributes. UV seams and independently animated
+    // parts must stay split. This runs once per layout, outside the draw loop.
+    std::unordered_map<StudioVertex,uint32_t,StudioVertexHash> lookup;
+    lookup.reserve(verts.size()/5);
+    model->vertices.reserve(verts.size()/5);
+    model->indices.reserve(verts.size());
+    for(const auto &v:verts){
+        auto [it,added]=lookup.emplace(v,uint32_t(model->vertices.size()));
+        if(added)model->vertices.push_back(v);
+        model->indices.push_back(it->second);
     }
     return model;
 }

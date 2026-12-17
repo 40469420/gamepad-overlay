@@ -75,6 +75,7 @@ struct StudioFrame {
     double time{};
     Color accent;
     float down[4]{},travel[4]{},direction[4]{},lt{},rt{},lb{},rb{},metal{},stickL{},stickR{};
+    float pressure[2]{};
     bool lcd{},deep{},originalPad{};
 };
 
@@ -87,12 +88,14 @@ struct StudioRenderer {
     gs_texture_t *normals{},*panorama{};
     std::shared_ptr<const StudioSky> currentSky;
     gs_vertbuffer_t *mesh{};
+    gs_indexbuffer_t *indices{};
     gs_texrender_t *front{},*back{},*supersample{};
     std::shared_ptr<const StudioModel> model;
     int grid{},styles[2]{};
     Point previous[2]{};
     double last=-1;
     void release(){
+        if(indices)gs_indexbuffer_destroy(std::exchange(indices,nullptr));
         if(mesh)gs_vertexbuffer_destroy(std::exchange(mesh,nullptr));
         if(normals)gs_texture_destroy(std::exchange(normals,nullptr));
         if(panorama)gs_texture_destroy(std::exchange(panorama,nullptr));
@@ -136,6 +139,7 @@ struct StudioRenderer {
             }
         }
         if(f.model!=model){
+            if(indices)gs_indexbuffer_destroy(std::exchange(indices,nullptr));
             if(mesh)gs_vertexbuffer_destroy(std::exchange(mesh,nullptr));
             if(normals)gs_texture_destroy(std::exchange(normals,nullptr));
             model=f.model;
@@ -146,19 +150,23 @@ struct StudioRenderer {
         if(!mesh && f.cfg.mode==2){
             // Upload the complete body in one allocation per vertex stream.
             auto *vb=gs_vbdata_create();
-            vb->num=model->triangles.size();
+            vb->num=model->vertices.size();
             vb->points=static_cast<vec3*>(bmalloc(sizeof(vec3)*vb->num));
             vb->num_tex=1;
             vb->tvarray=static_cast<gs_tvertarray*>(bzalloc(sizeof(gs_tvertarray)));
             auto *uv=static_cast<float*>(bmalloc(2*sizeof(float)*vb->num));
             vb->tvarray[0]={2,uv};
             for(size_t i=0;i<vb->num;++i){
-                const auto &v=model->triangles[i];
+                const auto &v=model->vertices[i];
                 vec3_set(vb->points+i,v.x,v.y,v.z);
                 uv[2*i]=v.u;uv[2*i+1]=v.v;
             }
             mesh=gs_vertexbuffer_create(vb,0);
             if(!mesh)return false;
+            const auto count=model->indices.size();
+            auto *data=bmemdup(model->indices.data(),count*sizeof(uint32_t));
+            indices=gs_indexbuffer_create(GS_UNSIGNED_LONG,data,count,0);
+            if(!indices)return false;
         }
         return true;
     }
@@ -214,17 +222,34 @@ struct StudioRenderer {
         }
         return true;
     }
-    void present(float alpha){
+    // Fit the front and back extremes before user zoom. The visible stock
+    // silhouette is narrower than the corners of the rectangular texture.
+    float fit(const StudioSettings &s,float yaw,float pitch)const{
+        const float cx=std::cos(yaw),sx=std::sin(yaw),cy=std::cos(pitch),sy=std::sin(pitch);
+        const float cr=std::cos(s.roll),sr=std::sin(s.roll);
+        float scale=.936f;
+        for(auto p:model->outline)for(float z:{0.f,-94.f}){
+            const float x=p.x*cx+z*sx,z1=z*cx-p.x*sx;
+            const float y=p.y*cy+z1*sy,w=1.f-(z1*cy-p.y*sy)*s.perspective;
+            const float nx=std::abs(x*cr-y*sr)/391.f,ny=std::abs(y*cr+x*sr)/251.f;
+            scale=std::min(scale,w/std::max(.1f,std::max(nx,ny)));
+        }
+        return scale*s.zoom;
+    }
+    void present(float alpha,float drift){
         auto *texture=gs_texrender_get_texture(supersample);
         sampler(surface,"image",texture);
         set(surface,"lens",0,0,0,alpha);
+        gs_matrix_push();
+        gs_matrix_translate3f(0,drift,0);
         while(gs_effect_loop(surface,"Resolve"))gs_draw_sprite(texture,0,width,height);
+        gs_matrix_pop();
     }
     bool draw(const StudioFrame &f,gs_texture_t *image,float alpha,float drift,uint64_t serial){
         if(!f.cfg.mode || !f.model || !init())return false;
         // Program and preview can draw the same completed image repeatedly.
         // Reuse the offscreen mesh only until the worker publishes a change.
-        if(resolved && serial==resolvedSerial){present(alpha);return true;}
+        if(resolved && serial==resolvedSerial){present(alpha,drift);return true;}
         resolved=false;
         if(!prepare(f))return fallback();
         auto cull=gs_get_cull_mode();
@@ -246,7 +271,9 @@ struct StudioRenderer {
             set(fx,j?"inputR":"inputL",w.input.x,w.input.y,w.focus.x,w.focus.y);
         }
         float x=f.tilt.x+(spatial?s.yaw:0),y=f.tilt.y+(spatial?s.pitch:0);
-        x=std::clamp(x,-1.25f,1.25f);y=std::clamp(y,-1.25f,1.25f);
+        x=std::clamp(x,spatial?-3.6f:-1.25f,spatial?3.6f:1.25f);
+        y=std::clamp(y,spatial?-2.8f:-1.25f,spatial?2.8f:1.25f);
+        set(fx,"camera",std::cos(s.roll),std::sin(s.roll),s.perspective);
         set(fx,"finish",s.rough,s.reflection,s.grain,f.metal);
         float cs=std::cos(s.azimuth),sn=std::sin(s.azimuth);
         set(fx,"lamp",cs*f.light.x-sn*f.light.y,sn*f.light.x+cs*f.light.y,s.strength,s.shadows);
@@ -262,54 +289,54 @@ struct StudioRenderer {
         set(fx,"capAB",caps[0].x,caps[0].y,caps[1].x,caps[1].y);
         set(fx,"capXY",caps[2].x,caps[2].y,caps[3].x,caps[3].y);
         set(fx,"triggers",f.lt,f.rt,ps?623.f:589.f,ps?27.5f:26.5f);
+        set(fx,"pressure",f.pressure[0],f.pressure[1],ps?186.f:223.f,ps?614.f:573.f);
         auto color4=[&](const char *key,Color c){set(fx,key,c.GetR()/255.f,c.GetG()/255.f,c.GetB()/255.f,1);};
         color4("glow",f.accent);color4("sky",s.sky);
-        set(fx,"scene",.5f/s.grid,1.f/s.grid,float(std::fmod(f.time,4096.)),spatial?.936f:1.f);
-        // Resolve a 2x mesh pass only for spatial rendering. Every flat frame
-        // still uses a single composite pass on the current OBS target.
-        bool resolve=false;
-        if(spatial && s.profile!=0){
-            if(!supersample)supersample=gs_texrender_create(GS_BGRA,GS_ZS_NONE);
-            if(supersample){
-                gs_texrender_reset(supersample);
-                resolve=gs_texrender_begin(supersample,width*2,height*2);
+        set(fx,"scene",.5f/s.grid,1.f/s.grid,float(std::fmod(f.time,4096.)),spatial?fit(s,x*.22f,y*.22f):1.f);
+        // Isolate the depth attachment from the OBS scene at every profile,
+        // including the native-size Performance pass.
+        if(spatial){
+            if(!supersample)supersample=gs_texrender_create(GS_BGRA,GS_Z16);
+            if(!supersample){gs_set_cull_mode(cull);return fallback();}
+            gs_texrender_reset(supersample);
+            const int scale=s.profile==0?2:s.profile==1?3:4;
+            if(!gs_texrender_begin(supersample,width*scale/2,height*scale/2)){
+                gs_set_cull_mode(cull);return fallback();
             }
-            if(resolve){
-                gs_ortho(0,width,0,height,-100,100);
-                gs_matrix_identity();
-                vec4 zero;vec4_zero(&zero);
-                gs_clear(GS_CLEAR_COLOR,&zero,0,0);
-                gs_blend_state_push();
-                // Composite antialiased front pixels over the sidewalls.
-                // Preserve premultiplied coverage through the 2x downsample.
-                gs_enable_blending(true);
-                gs_blend_function_separate(GS_BLEND_SRCALPHA,GS_BLEND_INVSRCALPHA,
-                                           GS_BLEND_ONE,GS_BLEND_INVSRCALPHA);
-            }
+            vec4 zero;vec4_zero(&zero);
+            gs_clear(GS_CLEAR_COLOR|GS_CLEAR_DEPTH,&zero,1.f,0);
+            gs_enable_depth_test(true);
+            gs_depth_function(GS_LESS);
+            gs_blend_state_push();
+            // Preserve premultiplied coverage through the downsample.
+            gs_enable_blending(true);
+            gs_blend_function_separate(GS_BLEND_SRCALPHA,GS_BLEND_INVSRCALPHA,
+                                       GS_BLEND_ONE,GS_BLEND_INVSRCALPHA);
         }
-        set(fx,"lens",x,y,spatial?1.f:0.f,resolve?1.f:alpha);
+        set(fx,"lens",x,y,spatial?1.f:0.f,spatial?1.f:alpha);
         gs_matrix_push();
-        gs_matrix_translate3f(0,drift,0);
         if(!spatial){
-            gs_matrix_translate3f(400+7*x,260+9*y,0);
+            gs_matrix_translate3f(400+7*x,260+9*y+drift,0);
             gs_matrix_rotaa4f(0,0,1,.06981317f*x);
             gs_matrix_translate3f(-400,-260,0);
         }
         while(gs_effect_loop(fx,"Draw")){
             if(spatial){
                 gs_load_vertexbuffer(mesh);
+                gs_load_indexbuffer(indices);
+                gs_draw(GS_TRIS,0,uint32_t(model->indices.size()));
                 gs_load_indexbuffer(nullptr);
-                gs_draw(GS_TRIS,0,0);
                 gs_load_vertexbuffer(nullptr);
             }else gs_draw_sprite(image,0,width,height);
         }
         gs_matrix_pop();
-        if(resolve){
+        if(spatial){
+            gs_enable_depth_test(false);
             gs_blend_state_pop();
             gs_texrender_end(supersample);
             resolved=true;
             resolvedSerial=serial;
-            present(alpha);
+            present(alpha,drift);
         }
         gs_set_cull_mode(cull);
         return true;

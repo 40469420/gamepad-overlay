@@ -1,4 +1,4 @@
-Gamepad Overlay 1.5.0
+Gamepad Overlay 1.5.1
 Two PCs on one private network
 
 Streaming PC

@@ -31,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -106,7 +107,8 @@ constexpr bool resinMaterial(long long id) { return id>=5 && id<=7; }
 #include "stream-options.inl"
 #include "studio-options.inl"
 #include "shell-map.inl"
-struct Settings {
+#include "component-layout.inl"
+struct Settings : ComponentLayout {
     ShellMap mapping;
     int transition{};
     float transitionSeconds=.32f;
@@ -137,8 +139,6 @@ struct Settings {
     Color light_tint{};
     int idle_style{};
     float delay{10}, fade_time{1}, floor_alpha{}, decay{10};
-    std::array<Point,std::size(parts)> centers{};
-    std::array<bool,std::size(parts)> visible{};
     bool spotify_bars{};
     bool rgb{}, reactive{}, icons{};
     int material{}, perimeter_mode{}, mix{};
@@ -1392,12 +1392,7 @@ void applyConfig(void *data, obs_data_t *values) {
     settings.heatmap=obs_data_get_bool(values,"input_heat");
     settings.decay=std::max(1.f,float(obs_data_get_int(values,"heat_decay")));
     settings.floating=obs_data_get_bool(values,"float_layout");
-    for (size_t i=0;i<std::size(parts);++i) {
-        const auto key=std::string("float_")+parts[i].id;
-        settings.visible[i]=obs_data_get_bool(values,key.c_str());
-        settings.centers[i]={float(obs_data_get_int(values,(key+"_x").c_str())),
-                             float(obs_data_get_int(values,(key+"_y").c_str()))};
-    }
+    static_cast<ComponentLayout&>(settings)=readComponents(values);
     settings.playstation = pads110::isPS(values);
     for (size_t i=0;i<layer_count;++i) {
         const bool on=obs_data_get_bool(values,layer_keys[i]);
@@ -2236,6 +2231,7 @@ StudioFrame snapshotStudio(const Overlay &o){
         return t*cfg.press_depth*.01f;
     };
     f.lt=depth(16);f.rt=depth(17);f.lb=depth(8);f.rb=depth(9);
+    f.pressure[0]=o.pad.bLeftTrigger/255.f;f.pressure[1]=o.pad.bRightTrigger/255.f;
     f.stickL=depth(6);f.stickR=depth(7);
     for(int i=0;i<4;i++){
         f.down[i]=(o.pad.wButtons & cap_masks[i])?1.f:0.f;
@@ -3767,9 +3763,7 @@ void render_artwork(Graphics &g, Overlay &overlay) {
     const bool floating=cfg.floating;
     const auto place=[&](size_t i,Point origin) {
         if (!floating) return;
-        g.ResetTransform();
-        const Point dest=cfg.visible[i] ? cfg.centers[i] : Point{-2000,-2000};
-        g.TranslateTransform(dest.x-origin.x,dest.y-origin.y);
+        cfg.place(g,int(i),origin);
     };
     const Color custom = overlay.settings.glow;
     const auto glow_color = [custom](Color standard) { return custom.GetA() ? custom : standard; };
@@ -3824,10 +3818,10 @@ void render_artwork(Graphics &g, Overlay &overlay) {
             const size_t part=(behind ? 4 : 6)+int(rightSide);
             if (!cfg.visible[part]) return;
             const Point center=cfg.centers[part];
-            g.ResetTransform();
+            place(part,center);
             GraphicsPath key;
             const float travel=styled ? fxDepth(overlay,fxId) : behind ? (cfg.press_travel ? value*cfg.press_depth/25500.f : 0.f) : depth(shoulderKey);
-            const float y=center.y+(behind ? -19.f:15.f)+travel*3;
+            const float y=center.y+travel*3;
             const float w=behind ? 92.f:122.f;
             lcd_outline(key,RectF(center.x-w/2,y-15,w,30.f),10.f);
 
@@ -3915,19 +3909,25 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         }
     };
 
+    auto drawShoulder=[&](int id){
+        const bool rightSide=id==5 || id==7,behind=id<6;
+        const BYTE amount=behind?(rightSide?overlay.pad.bRightTrigger:overlay.pad.bLeftTrigger):0;
+        const bool down=!behind && (overlay.pad.wButtons & (rightSide?XINPUT_GAMEPAD_RIGHT_SHOULDER:XINPUT_GAMEPAD_LEFT_SHOULDER));
+        if(ps){
+            if(rightSide)shoulder(ps_right,ps_right_seam,amount,down,behind);
+            else shoulder(ps_left,ps_left_seam,amount,down,behind);
+        }else{
+            if(rightSide)shoulder(right,right_seam,amount,down,behind);
+            else shoulder(left,left_seam,amount,down,behind);
+        }
+    };
     // Reuse the exact BGRA base, including trigger seams, for resting triggers.
-    const bool cacheable=!floating && !overlay.pad.bLeftTrigger && !overlay.pad.bRightTrigger &&
+    if(!floating){
+    const bool cacheable=!overlay.pad.bLeftTrigger && !overlay.pad.bRightTrigger &&
                          !overlay.heat[16] && !overlay.heat[17] && !fxActive(overlay,16) && !fxActive(overlay,17);
     if (!cacheable || overlay.shell_base.empty()) {
-    if (ps) {
-        shoulder(ps_left, ps_left_seam, overlay.pad.bLeftTrigger, false, true);
-        shoulder(ps_right, ps_right_seam, overlay.pad.bRightTrigger, false, true);
-    } else {
-        shoulder(left, left_seam, overlay.pad.bLeftTrigger, false, true);
-        shoulder(right, right_seam, overlay.pad.bRightTrigger, false, true);
-    }
+    drawShoulder(4);drawShoulder(5);
     Image *shell = overlay.scaled_artwork ? overlay.scaled_artwork.get() : overlay.artwork.get();
-    if (!floating) {
         // Trigger travel only changes the top strip. Reuse the untouched rows below it.
         constexpr int split=116;
         if(!cacheable && !overlay.shell_base.empty()){
@@ -3943,18 +3943,12 @@ void render_artwork(Graphics &g, Overlay &overlay) {
             g.Flush(FlushIntentionSync);
             overlay.shell_base=overlay.pixels;
         }
-    }
     } else {
         g.Flush(FlushIntentionSync);
         std::memcpy(overlay.pixels.data(),overlay.shell_base.data(),overlay.pixels.size());
     }
-    if (!floating) apply_shell(g,overlay);
-    if (ps) {
-        shoulder(ps_left, ps_left_seam, 0, overlay.pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER, false);
-        shoulder(ps_right, ps_right_seam, 0, overlay.pad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER, false);
-    } else {
-        shoulder(left, left_seam, 0, overlay.pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER, false);
-        shoulder(right, right_seam, 0, overlay.pad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER, false);
+    apply_shell(g,overlay);
+    drawShoulder(6);drawShoulder(7);
     }
     auto lit = [&](float x, float y, WORD mask, float rx, float ry, int direction = -1) {
         const bool down=overlay.pad.wButtons & mask;
@@ -4236,8 +4230,9 @@ void render_artwork(Graphics &g, Overlay &overlay) {
             }
         }
     };
-    const WORD face_inputs[] = {XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y};
     const auto &face_outlines = ps ? ps_buttons : xbox_buttons;
+    auto drawFaces=[&]{
+    const WORD face_inputs[] = {XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y};
     place(2,ps ? at(1003,154) : at(967,669));
     if (!overlay.face_colors_cache) {
         float left = width, top = height, right = 0, bottom = 0;
@@ -4287,6 +4282,8 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         g.DrawImage(overlay.face_colors_cache.get(), overlay.face_colors_bounds);
     for (size_t i = 0; i < std::size(face_inputs); ++i)
         highlight(face_outlines[i], face_inputs[i], overlay.settings.face_colors[i]);
+    };
+    auto drawPad=[&]{
     const Point dish=ps ? at(535,156) : at(667,792);
     place(3,dish);
     if(cfg.padStyle && (!floating || cfg.visible[3])){
@@ -4394,24 +4391,11 @@ void render_artwork(Graphics &g, Overlay &overlay) {
         xbox_direction(XINPUT_GAMEPAD_DPAD_LEFT, 3);
     }
         }
-    if (floating || ps || !overlay.settings.lcd_enabled)
-        lit(ps ? 616 : 715, ps ? 78 : 662, XINPUT_GAMEPAD_BACK, ps ? 12.f : 17.f, ps ? 19.f : 16.f);
-    if (floating || ps || !overlay.settings.lcd_enabled)
-        lit(ps ? 920 : 824, ps ? 78 : 662, XINPUT_GAMEPAD_START, ps ? 12.f : 17.f, ps ? 19.f : 16.f);
-
-    if (cfg.lcd_enabled && (!floating || cfg.visible[8])) {
-        place(8,{400.f,ps ? 153.5f:191.f});
-        paint_display(g,overlay);
-    }
-    if (cfg.logo_enabled && (!floating || cfg.visible[9])) {
-        place(9,{400.f,ps ? 296.f:118.f});
-        draw_logo_lcd(g,overlay);
-    }
-    if (floating) g.ResetTransform();
-    for (size_t i=0;i<2;++i) {
-        if (floating && !cfg.visible[i]) continue;
+    };
+    auto drawStick=[&](size_t i){
         const Point c=floating ? cfg.centers[i] : i==0 ? (ps ? at(641,269):at(570,670)) :
                                                         (ps ? at(894,269):at(872,788));
+        place(i,c);
         const float r=stick_radius(cfg,i);
         stick(g,overlay,i,c,r);
         if(cfg.partTint){
@@ -4434,7 +4418,30 @@ void render_artwork(Graphics &g, Overlay &overlay) {
             Pen rim(heat_color(hot),3.f);
             g.DrawEllipse(&rim,c.x-r,c.y-r,2*r,2*r);
         }
+    };
+    for(int id:floating?cfg.order:stockOrder){
+        if(floating && !cfg.visible[id])continue;
+        switch(id){
+        case 0:case 1:drawStick(id);break;
+        case 2:drawFaces();break;
+        case 3:drawPad();break;
+        case 4:case 5:case 6:case 7:if(floating)drawShoulder(id);break;
+        case 8:
+            if(cfg.lcd_enabled){place(8,{400.f,ps?153.5f:191.f});paint_display(g,overlay);}
+            break;
+        case 9:
+            if(cfg.logo_enabled){place(9,{400.f,ps?296.f:118.f});draw_logo_lcd(g,overlay);}
+            break;
+        case 10:case 11:
+            if(floating || ps || !cfg.lcd_enabled){
+                const bool back=id==10;
+                lit(ps?(back?616:920):(back?715:824),ps?78:662,back?XINPUT_GAMEPAD_BACK:XINPUT_GAMEPAD_START,
+                    ps?12.f:17.f,ps?19.f:16.f);
+            }
+            break;
+        }
     }
+    if(floating)g.ResetTransform();
 }
 void paint_frame(Overlay &overlay) {
     Bitmap bitmap(width, height, width * 4, PixelFormat32bppARGB, overlay.pixels.data());
@@ -4634,12 +4641,7 @@ void defaults(obs_data_t *values) {
     obs_data_set_default_int(values,"idle_delay",10);
     obs_data_set_default_int(values,"fade_ms",800);
     obs_data_set_default_int(values,"heat_decay",12);
-    for (const auto &part:parts) {
-        const auto key=std::string("float_")+part.id;
-        obs_data_set_default_bool(values,key.c_str(),true);
-        obs_data_set_default_int(values,(key+"_x").c_str(),part.x);
-        obs_data_set_default_int(values,(key+"_y").c_str(),part.y);
-    }
+    componentDefaults(values);
     obs_data_set_default_int(values, "ring_radius", 15);
     obs_data_set_default_bool(values, layer_keys[rim_impact], true);
     obs_data_set_default_bool(values, "rim_linked", true);
@@ -4712,8 +4714,9 @@ bool update_property_visibility(obs_properties_t *props, obs_property_t *, obs_d
     show("activity","studio_map",renderer!=0);
     for(auto &range:studioRanges){
         const std::string k=range.key;
-        const bool angle=k=="studio_yaw" || k=="studio_pitch";
-        show("activity",range.key,renderer && (!angle || renderer==2) &&
+        const bool spatial=k=="studio_yaw" || k=="studio_pitch" || k=="studio_roll" ||
+            k=="studio_zoom" || k=="studio_perspective";
+        show("activity",range.key,renderer && (!spatial || renderer==2) &&
             (k!="studio_grid" || obs_data_get_int(values,"studio_profile")==3));
     }
     show("activity","press_depth",obs_data_get_bool(values,"press_travel"));
@@ -4732,8 +4735,9 @@ bool update_property_visibility(obs_properties_t *props, obs_property_t *, obs_d
     const auto selected=obs_data_get_int(values,"edit_part");
     for (size_t i=0;i<std::size(parts);++i) {
         const auto key=std::string("float_")+parts[i].id;
-        show("float_layout",key.c_str(),selected==int(i));
-        const bool edit=selected==int(i) && obs_data_get_bool(values,key.c_str());
+        const bool unlocked=!obs_data_get_bool(values,(key+"_locked").c_str());
+        show("float_layout",key.c_str(),selected==int(i) && unlocked);
+        const bool edit=selected==int(i) && unlocked && obs_data_get_bool(values,key.c_str());
         show("float_layout",(key+"_x").c_str(),edit);
         show("float_layout",(key+"_y").c_str(),edit);
     }

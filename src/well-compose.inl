@@ -1,3 +1,24 @@
+// Effects that sample the current frame need the same pivot, scale and angle
+// as the Graphics transform used to draw the well.
+struct WellBackdrop {
+    const Overlay &o;
+    Point center;
+    float c=1,s=0;
+    WellBackdrop(const Overlay &source,size_t side,Point origin):o(source),center(origin){
+        if(!o.settings.floating)return;
+        float a=o.settings.degrees[side]*.017453293f,k=o.settings.percent[side]*.01f;
+        c=k*std::cos(a);s=k*std::sin(a);
+    }
+    float sample(int x,int y,int channel)const{
+        if(c!=1 || s!=0){
+            float dx=x-center.x,dy=y-center.y;
+            x=int(std::round(center.x+c*dx-s*dy));
+            y=int(std::round(center.y+s*dx+c*dy));
+        }
+        if(unsigned(x)>=width || unsigned(y)>=height)return 0;
+        return o.pixels[(y*width+x)*4+channel];
+    }
+};
 // Composite only the stick's bounding square. Unmodified legacy layers bypass this path.
 template<class Paint>
 void composeWell(Graphics &g,const Overlay &o,size_t side,int id,Point center,float r,Paint paint){
@@ -28,6 +49,7 @@ void composeWell(Graphics &g,const Overlay &o,size_t side,int id,Point center,fl
             const bool gradient=t.palette && (background || id<chromatic || id==trail_layer);
             if(t.blend && !background)g.Flush(FlushIntentionSync);
             const int x0=int(center.x)-n/2,y0=int(center.y)-n/2;
+            const WellBackdrop backdrop(o,side,center);
             if(t.power>0){
                 auto &blur=scene.blur;
                 blur.resize(n*n);
@@ -61,8 +83,7 @@ void composeWell(Graphics &g,const Overlay &o,size_t side,int id,Point center,fl
                     v=(v*alpha*(gradient&&background?sat7(lum*2):1)+halo*glow)/out;
                     if(!t.blend)return v;
                     float base=background?float((p>>ch)&255):0;
-                    if(!background && unsigned(x0+i)<width && unsigned(y0+j)<height)
-                        base=o.pixels[((y0+j)*width+x0+i)*4+ch/8];
+                    if(!background)base=backdrop.sample(x0+i,y0+j,ch/8);
                     return t.blend==1?v+base:t.blend==2?v+base-v*base/255:v*base/255;
                 };
                 pixels[ix]=(DWORD(out*t.alpha*255)<<24)|(rgb7(channel(src.GetR(),t.halo.GetR(),16),

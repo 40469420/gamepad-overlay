@@ -1,8 +1,9 @@
-// Opt-in so existing OBS scenes remain pixel-identical.
+// Keep the original renderer IDs and default to Classic.
 struct StudioSettings {
     int mode{}, profile{}, grid{};
     float rough{}, reflection{}, strength{}, grain{}, bounce{}, shadows{}, yaw{}, pitch{};
     float azimuth{},elevation{},softness{},rotation{},impulse{},damping{};
+    float roll{},zoom{},perspective{};
     Color sky;
 };
 struct StudioRange {const char *key,*label;int initial,lo,hi;};
@@ -13,15 +14,18 @@ constexpr StudioRange studioRanges[]={
     {"studio_key","Key light intensity (%)",48,0,100},
     {"studio_bounce","LCD and button spill (%)",34,0,100},
     {"studio_shadows","Contact shadows (%)",40,0,100},
-    {"studio_yaw","Horizontal angle (degrees)",0,-15,15},
-    {"studio_pitch","Vertical angle (degrees)",0,-15,15},
+    {"studio_yaw","Horizontal angle (degrees)",0,-40,40},
+    {"studio_pitch","Vertical angle (degrees)",0,-30,30},
     {"studio_grid","Liquid grid per well",80,40,128},
     {"studio_azimuth","Key light rotation (degrees)",0,-180,180},
     {"studio_elevation","Key light elevation (degrees)",52,12,85},
     {"studio_softness","Shadow softness (%)",56,0,100},
     {"studio_rotation","Environment rotation (degrees)",0,-180,180},
     {"studio_impulse","Liquid response (%)",100,0,170},
-    {"studio_damping","Liquid damping (%)",50,0,100}
+    {"studio_damping","Liquid damping (%)",50,0,100},
+    {"studio_roll","Camera roll (degrees)",0,-20,20},
+    {"studio_zoom","Camera zoom (%)",100,55,115},
+    {"studio_perspective","Perspective (0 = orthographic)",100,0,150}
 };
 void studioDefaults(obs_data_t *v){
     obs_data_set_default_int(v,"studio_mode",0);
@@ -34,7 +38,7 @@ void studioProperties(obs_properties_t *p){
         auto *menu=obs_properties_add_list(p,key,name,OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
         int i=0;for(auto item:names)obs_property_list_add_int(menu,item,i++);
     };
-    list("studio_mode","OBS renderer (preview stays classic)",{"Classic","GPU Studio","3D Studio (experimental)"});
+    list("studio_mode","OBS renderer (preview stays classic)",{"Classic","GPU Studio","3D Studio"});
     list("studio_profile","Rendering profile",{"Performance","Balanced","Quality","Custom"});
     obs_properties_add_color(p,"studio_sky","Environment color");
     obs_properties_add_path(p,"studio_map","Reflection environment (2:1 PNG)",OBS_PATH_FILE,"PNG (*.png)",nullptr);
@@ -55,6 +59,8 @@ StudioSettings readStudio(obs_data_t *v){
     s.azimuth=read(9)*.017453293f;s.elevation=read(10)*.017453293f;
     s.softness=read(11)*.01f;s.rotation=read(12)/360.f;
     s.impulse=read(13)*.01f;s.damping=.45f+read(14)*.011f;
+    s.roll=read(15)*.017453293f;s.zoom=read(16)*.01f;
+    s.perspective=read(17)/145000.f;
     const auto c=obs_data_get_int(v,"studio_sky");
     s.sky=Color(255,BYTE(c),BYTE(c>>8),BYTE(c>>16));
     return s;

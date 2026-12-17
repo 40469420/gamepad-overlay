@@ -4,6 +4,7 @@ uniform texture2d geometry;
 uniform texture2d panorama;
 uniform texture2d field;
 uniform float4 lens;
+uniform float4 camera;
 uniform float4 wellL;
 uniform float4 wellR;
 uniform float4 finish;
@@ -14,6 +15,7 @@ uniform float4 switches;
 uniform float4 lighting;
 uniform float4 press;
 uniform float4 triggers;
+uniform float4 pressure;
 uniform float4 capAB;
 uniform float4 capXY;
 uniform float4 glow;
@@ -38,8 +40,14 @@ OutV VS(Vert v){
     float2 xy=p.xy-float2(400.0,260.0);
     float cap=part>=8.0 && part<12.0?part-6.0:part;
     float depth=cap==2.0?travel.x:cap==3.0?travel.y:cap==4.0?travel.z:cap==5.0?travel.w:0.0;
-    z-=depth*7.0;
-    if(part>=13.0){
+    if(cap>=2.0 && cap<=5.0)z+=2.0-depth*8.5;
+    if(part>=28.0){
+        float pull=lerp(triggers.x,triggers.y,part-28.0);
+        float a=pull*0.31;
+        float h=xy.y+166.0;
+        xy.y=h*cos(a)-(z+18.0)*sin(a)-166.0;
+        z=h*sin(a)+(z+18.0)*cos(a)-18.0;
+    }else if(part>=13.0){
         // Stock D-pad. Other designs keep the continuous rocker below.
         if(display.z<0.5)xy=float2(0.0,0.0);
         if(part<23.0){
@@ -47,7 +55,7 @@ OutV VS(Vert v){
             float2 axis=float2(directions.w-directions.z,directions.y-directions.x);
             float pivot=clamp(dot((p.xy-float2(304.05,308.39))/59.0,axis),-1.12,1.12);
             float push=key==13.0?directions.x:key==14.0?directions.y:key==15.0?directions.z:key==16.0?directions.w:pivot;
-            z-=push*5.5;
+            z+=3.5-push*5.5;
         }
     }
     if(part==0.0 && lens.z>0.5){
@@ -62,12 +70,10 @@ OutV VS(Vert v){
         float2 recess=1.0-smoothstep(-13.0,0.0,rings);
         z+=3.4*(lip.x+lip.y)-dot(recess,4.0+switches.zw*3.5);
         float sd=step(0.0,xy.x);
-        float trigger=lerp(triggers.x,triggers.y,sd);
         float bumper=lerp(switches.x,switches.y,sd);
         float hinge=(1.0-smoothstep(61.0,101.0,p.y))*(1.0-smoothstep(53.0,96.0,abs(abs(xy.x)-202.0)));
-        float pull=lerp(bumper,trigger,1.0-smoothstep(50.0,73.0,p.y));
-        z+=hinge*(5.0-8.0*pull);
-        xy.y+=hinge*pull*1.75;
+        z+=hinge*(5.0-8.0*bumper);
+        xy.y+=hinge*bumper*2.8;
         float2 glass=abs(p.xy-float2(400.0,lighting.y))-lighting.zw;
         z+=display.x*2.8*(1.0-smoothstep(-5.0,6.0,max(glass.x,glass.y)));
     }
@@ -77,9 +83,13 @@ OutV VS(Vert v){
     float z1=z*cs.x-xy.x*sn.x;
     float y=xy.y*cs.y+z1*sn.y;
     float z2=z1*cs.y-xy.y*sn.y;
-    float scale=1450.0/(1450.0-z2);
-    float2 pos=float2(x,y)*scale*scene.w+float2(400.0,260.0);
-    o.pos=mul(float4(pos,0.0,1.0),ViewProj);
+    if(lens.z>0.5){
+        // Direct3D clip space in the private 800:520 render target. Keeping
+        // W gives perspective-correct texture interpolation and depth.
+        float w=1.0-z2*camera.z;
+        float2 q=float2(x*camera.x-y*camera.y,y*camera.x+x*camera.y);
+        o.pos=float4(q*float2(0.0025,-0.00384615385)*scene.w,0.5-z2*0.001,w);
+    }else o.pos=mul(float4(p.xy,0.0,1.0),ViewProj);
     o.uv=v.uv;
     o.region=float2(part,z);
     return o;
@@ -176,12 +186,29 @@ float3 liquid(float2 p,float side,float style){
     float3 film=float3(125.0,133.0,140.0)+float3(120.0,118.0,114.0)*sin(phase+float3(0.0,2.1,4.2));
     return saturate((float3(9.0,10.0,21.0)+intensity*film)/255.0);
 }
+float3 oriented(float3 n){
+    float2 angles=lens.xy*0.22;
+    float2 cs=cos(angles),sn=sin(angles);
+    float x=n.x*cs.x+n.z*sn.x;
+    float z=n.z*cs.x-n.x*sn.x;
+    float y=n.y*cs.y+z*sn.y;
+    return float3(x*camera.x-y*camera.y,y*camera.x+x*camera.y,z*cs.y-n.y*sn.y);
+}
+float3 materialNormal(float2 slope){
+    if(lens.z>0.5)return oriented(normalize(float3(slope,1.0)));
+    return normalize(float3(slope+lens.xy*0.21,1.0));
+}
 float4 PS(OutV v):TARGET{
-    float4 c=image.Sample(linearSampler,v.uv);
     float2 px=v.uv*float2(800.0,520.0);
     // Part is constant over a triangle. Round after interpolation before
     // indexing so no pixel can accidentally take a neighboring cap's normal.
     float part=floor(v.region.x+0.5);
+    float4 c=image.Sample(linearSampler,v.uv);
+    if(part>=28.0){
+        float hi=band(v.region.y+29.0,11.0);
+        float3 tone=lerp(float3(0.09,0.095,0.11),c.rgb,c.a);
+        return float4(tone*(0.72+0.25*hi)+sky.rgb*hi*finish.y,lens.w);
+    }
     if(part>=13.0){
         clip(display.z-0.5);
         if(part>=23.0)return float4(c.rgb*0.31+float3(0.028,0.029,0.031),lens.w);
@@ -192,7 +219,7 @@ float4 PS(OutV v):TARGET{
         float2 pivot=triggers.z>610.0?float2(178.65,195.29):float2(304.05,308.39);
         float2 axis=float2(directions.w-directions.z,directions.y-directions.x);
         float2 normal=part==17.0?(pivot-px)*0.002+axis*0.093:(px-pivot)*0.002;
-        float3 n=normalize(float3(normal+lens.xy*0.21,1.0));
+        float3 n=materialNormal(normal);
         float3 light=normalize(float3(lamp.xy,rig.x));
         float3 tint=c.rgb*(1.0+(dot(n,light)-light.z)*lamp.z);
         return float4(saturate(tint+studio(n,0.55)*finish.y*0.23),lens.w);
@@ -211,6 +238,11 @@ float4 PS(OutV v):TARGET{
         float seam=band(v.region.y+36.0,2.5);
         return float4(c.rgb*(0.68+0.006*v.region.y)*(1.0-0.65*seam),lens.w);
     }
+    // The CPU illustration includes the live trigger above the shell.
+    // Its independent mesh owns that strip in the spatial pass.
+    float4 geo=geometry.Sample(linearSampler,v.uv);
+    if(lens.z>0.5 && part==0.0 && px.y<116.0)
+        c.a=min(c.a,saturate(geo.a*16.0));
     clip(c.a-0.011);
     float2 a=(px-wellL.xy)/wellL.z;
     float2 b=(px-wellR.xy)/wellR.z;
@@ -227,9 +259,8 @@ float4 PS(OutV v):TARGET{
         c.a*=lens.w;
         return c;
     }
-    float4 geo=geometry.Sample(linearSampler,v.uv);
     float2 normal=geo.rg*2.0-1.0;
-    float3 n=normalize(float3(normal+lens.xy*0.21,1.0));
+    float3 n=materialNormal(normal);
     float3 light=normalize(float3(lamp.xy,rig.x));
     float rough=finish.x;
     float3 spec=studio(n,rough)*finish.y*(1.18-rough*0.66);
@@ -269,11 +300,24 @@ float4 PS(OutV v):TARGET{
     float edge=saturate(1.0-(rad-1.0)*9.0);
     surface*=1.0-edge*lamp.w*0.38;
     c.rgb=lerp(c.rgb,saturate(surface),geo.b);
+    // A fully pulled trigger can disappear behind its bumper. Show the
+    // observed pressure on the front edge, independent of travel settings.
+    if(lens.z>0.5 && part==0.0 && px.y<101.0 && geo.a<0.60){
+        float right=step(400.0,px.x);
+        float value=lerp(pressure.x,pressure.y,right);
+        float span=abs(px.x-lerp(pressure.z,pressure.w,right));
+        float spanMax=triggers.z>610.0?41.0:50.0;
+        float active=saturate(value*14.0)*(1.0-smoothstep(spanMax-5.0,spanMax,span));
+        float strip=band(geo.a-0.25,0.29);
+        float fill=1.0-smoothstep(value*spanMax-2.0,value*spanMax+2.0,span);
+        float3 led=lerp(float3(0.05,0.06,0.08),glow.rgb,fill*strip);
+        c.rgb=lerp(c.rgb,led,active*(1.0-smoothstep(0.36,0.57,geo.a)));
+    }
     if(part>=2.0 && part<6.0){
         float2 center=part==2.0?capAB.xy:part==3.0?capAB.zw:part==4.0?capXY.xy:capXY.zw;
         float2 local=(px-center)/float2(triggers.w,triggers.w*0.97);
         float bevel=smoothstep(0.86,1.0,length(local));
-        float3 dome=normalize(float3(local*(0.11+0.62*bevel)+lens.xy*0.21,1.0));
+        float3 dome=materialNormal(local*(0.11+0.62*bevel));
         float3 sheen=studio(dome,0.42)*finish.y*(0.24+0.51*bevel);
         c.rgb*=0.90+0.10*smoothstep(-4.0,6.0,v.region.y)+lamp.z*(dot(dome,light)-light.z);
         c.rgb=saturate(c.rgb+sheen);

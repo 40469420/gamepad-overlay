@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(gamepad-overlay VERSION 1.5.0 LANGUAGES C CXX)
+project(gamepad-overlay VERSION 1.5.1 LANGUAGES C CXX)
 set(GAMEPAD_OVERLAY_PRERELEASE "")
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -47,6 +47,17 @@ if(MSVC)
   target_compile_options(gamepad-overlay PRIVATE /utf-8)
 endif()
 target_link_libraries(gamepad-overlay PRIVATE SDL3::SDL3-static ${libobs_target} gdiplus xinput winhttp advapi32 shell32 windowsapp shlwapi comdlg32 ws2_32 bcrypt crypt32)
+
+# Developer checks are opt-in and never installed with the plugin.
+foreach(check studio-check layout-check)
+  add_executable(${check} EXCLUDE_FROM_ALL tools/${check}.cpp src/media.cpp src/twitch.cpp)
+  target_compile_features(${check} PRIVATE cxx_std_17)
+  target_compile_definitions(${check} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(${check} PRIVATE $<TARGET_PROPERTY:gamepad-overlay,LINK_LIBRARIES>)
+  if(MSVC)
+    target_compile_options(${check} PRIVATE /utf-8)
+  endif()
+endforeach()
 # Optional portable companion for the gaming PC. No OBS runtime required.
 add_executable(gamepad-sender WIN32 src/sender.cpp)
 target_compile_features(gamepad-sender PRIVATE cxx_std_17)

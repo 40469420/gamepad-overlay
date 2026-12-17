@@ -27,10 +27,8 @@ void accent7(Graphics &g,const Overlay &o,size_t side,int id,Point center,float 
         if(energy>.015f){
             const int x0=int(head.x)-24,y0=int(head.y)-24;
             std::array<DWORD,48*48> lens{};
-            auto sample=[&](int x,int y,int channel){
-                if(unsigned(x)>=width || unsigned(y)>=height)return 0.f;
-                return float(o.pixels[(y*width+x)*4+channel]);
-            };
+            const WellBackdrop backdrop(o,side,center);
+            auto sample=[&](int x,int y,int channel){return backdrop.sample(x,y,channel);};
             for(int y=0;y<48;y++)for(int x=0;x<48;x++){
                 float m=1-((x-24)*(x-24)+(y-24)*(y-24))/576.f;
                 if(m<=0)continue;

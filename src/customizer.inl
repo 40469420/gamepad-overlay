@@ -130,7 +130,7 @@ struct Preview {
 
 enum Page {Appearance,Buttons,ButtonFx,Wells,Effects,Rim,Display,Lighting,Floating,Idle,Twitch,Presets,Pins,Active,Count};
 constexpr const wchar_t *names[]={L"Appearance",L"Buttons",L"Button effects",L"Stick wells",L"Stick effects",L"Rim impact",
-    L"LCD displays",L"Lighting",L"Floating components",L"Motion & idle",L"Twitch",L"Presets",L"Favorites",L"Active effects"};
+    L"LCD displays",L"Lighting",L"Canvas & layers",L"Motion & idle",L"Twitch",L"Presets",L"Favorites",L"Active effects"};
 constexpr const wchar_t *icons[]={L"\uE790",L"\uE7FC",L"\uE945",L"\uECCA",L"\uE945",L"\uE81E",L"\uE7F4",
     L"\uE706",L"\uE8FD",L"\uE708",L"\uE714",L"\uE8B7",L"\uE734",L"\uE9D9"};
 int category(const std::string &group,const std::string &k) {
@@ -152,7 +152,8 @@ struct Field { obs_property_t *prop; int page; Str section; bool visible; };
 constexpr const wchar_t *linkTargets[]={
     L"https://github.com/40469420/gamepad-overlay",L"https://x.com/Machixo",L"https://stick.adderall.pro"
 };
-enum Action {TransferTheme,ResetMapping,ShowPairing,ForgetPairing,TwConnect,TwForget,TwTest,TwActivate,TwCopy,TwRenew,TwRegister,TwPaste,TwCancel,FxJump,SelectFxColor,FxPick,FxDemo,FxCopy,FxPaste,FxGroup,FxClear,FxClearGroup,TuneView,TuneReset,OpenLink,ReleasePage,Scope,Nav,LayerRow,LayerSwitch,Demo,FieldClick,Clear,BadApple,Zoom,Background,Undo,Redo,Compare,Fold,Hex,Dropper,Swatch,Builtin,UsePreset,DiscardPreset,Reset,Apply,Cancel,Save,Load,Canvas,Scroll};
+enum Action {TransferTheme,ResetMapping,ShowPairing,ForgetPairing,TwConnect,TwForget,TwTest,TwActivate,TwCopy,TwRenew,TwRegister,TwPaste,TwCancel,FxJump,SelectFxColor,FxPick,FxDemo,FxCopy,FxPaste,FxGroup,FxClear,FxClearGroup,TuneView,TuneReset,OpenLink,ReleasePage,Scope,Nav,LayerRow,LayerSwitch,Demo,FieldClick,Clear,BadApple,Zoom,Background,Undo,Redo,Compare,Fold,Hex,Dropper,Swatch,Builtin,UsePreset,DiscardPreset,Reset,Apply,Cancel,Save,Load,Canvas,Scroll,
+    LayoutToggle,LayoutSnap,LayoutRow,LayoutLock,LayoutShow,LayoutGroup,LayoutSplit,LayoutRaise,LayoutLower,LayoutAlign,LayoutSize,LayoutAngle,LayoutReset};
 struct Hit {RectF r; Action action; int index{}; obs_property_t *prop{};};
 constexpr DWORD fg=0xfff2f2f4, muted=0xffaaaab0, border=0xff39393e, dark=0xff171719;
 void box(Graphics &g,RectF r,DWORD fill,float radius=6) {
@@ -270,7 +271,6 @@ struct Editor : MenuText {
         order[to]=id;
         for(int i=0;i<lcd_count;++i)obs_data_set_int(data(),lcd_key(i,"order").c_str(),order[i]);
     }
-    PointF offset;
     Str query;
     std::string editing;
     bool pending{};
@@ -443,6 +443,7 @@ struct Editor : MenuText {
         text(g,s,r,14,primary?dark:fg,primary,true);
         hits.push_back({r,a,i});
     }
+    #include "component-editor.inl"
     std::vector<RectF> pattern;
     void drawPreview(Graphics &g) {
         const float mid=w-side-right;
@@ -481,7 +482,7 @@ struct Editor : MenuText {
                 Rect target(int(std::round(controller.X*scale)),int(std::round(controller.Y*scale)),
                             int(std::round(controller.Width*scale)),int(std::round(controller.Height*scale)));
 
-                if (t.x || t.y) {
+                if ((t.x || t.y) && !editingLayout()) {
                     const float cx=target.X+target.Width*.5f, cy=target.Y+target.Height*.5f;
                     g.TranslateTransform(cx+7*t.x*target.Width/800,cy+9*t.y*target.Height/520);
                     g.RotateTransform(4*t.x);
@@ -493,6 +494,7 @@ struct Editor : MenuText {
             box(g,{w-right-126,26,8,8},connected?0xff7cdaae:0xff888891,4);
             text(g,connected?L"Connected":L"Disconnected",{w-right-110,14,108,31},13,ink);
         }
+        if(editingLayout())drawLayout(g);
         text(g,comparing?L"Original":L"Live preview",{side+19,13,171,34},19,ink,true);
         hits.push_back({viewport,Canvas});
         button(g,{side+mid/2-65,h-162,130,32},comparing?L"Original":L"Hold to compare",Compare,0,comparing);
@@ -550,6 +552,8 @@ struct Editor : MenuText {
             text(g,s,{x,y,span-31,28},13,muted,true);y+=34;
         };
         const bool compactFx=page==ButtonFx && query.empty();
+        const bool layersPanel=page==Floating && query.empty();
+        if(layersPanel){drawLayersPanel(g,x,y,span);++count;}
         if(compactFx){drawButtonPanel(g,x,y,span);++count;}
         if(page==Active && query.empty()){summary(g,x,y,span);++count;}
         if(page==Pins && query.empty()){
@@ -612,7 +616,7 @@ struct Editor : MenuText {
             button(g,{x+halfWidth+4,y,halfWidth,32},L"Customize",TuneView,1,tuning);
             y+=44;
         }
-        if(!compactFx)for(auto &f:fields) {
+        if(!compactFx && !layersPanel)for(auto &f:fields) {
             if(f.page==Twitch && twState.login.empty())continue;
             if(!f.visible || (query.empty() && page!=Pins && f.page!=page)) continue;
             if(query.empty() && page==Pins && !pinned(obs_property_name(f.prop)))continue;
@@ -977,13 +981,13 @@ struct Editor : MenuText {
         if(page==ButtonFx && query.empty()){
             const bool ps=pads110::isPS(data());
             const bool floating=obs_data_get_bool(data(),"float_layout");
+            const auto layout=readComponents(data());
             int best=-1;float distance=1;
             auto target=[&](int id,int part,float x,float y,float dx,float dy,float rx,float ry){
                 if(floating){
-                    auto key=std::string("float_")+parts[part].id;
-                    if(!obs_data_get_bool(data(),key.c_str()))return;
-                    x=float(obs_data_get_int(data(),(key+"_x").c_str()));
-                    y=float(obs_data_get_int(data(),(key+"_y").c_str()));
+                    if(!layout.visible[part])return;
+                    auto p=localPoint(layout,part,{u,v});
+                    x=u-p.x;y=v-p.y;
                 }
                 float d=std::hypot((u-x-dx)/rx,(v-y-dy)/ry);
                 if(d<=distance){distance=d;best=id;}
@@ -996,26 +1000,14 @@ struct Editor : MenuText {
             for(int j=0;j<2;++j){
                 target(6+j,j,ps?(j?520:279):(j?499:212),ps?298:(j?305:197),0,0,57,57);
                 float cx=j?600:200;
-                target(16+j,4+j,cx,ps?60:56,0,floating?-19:0,65,floating?17:10);
-                target(8+j,6+j,cx,ps?77:78,0,floating?15:0,69,floating?17:14);
+                target(16+j,4+j,cx,ps?60:56,0,0,65,floating?17:10);
+                target(8+j,6+j,cx,ps?77:78,0,0,69,floating?17:14);
             }
             if(best>=0)buttonAction(FxPick,best);
             return;
         }
         if(obs_data_get_bool(data(),"float_layout")) {
-            for(int i=int(std::size(parts))-1;i>=0;--i) {
-                const auto k=std::string("float_")+parts[i].id;
-                if(!obs_data_get_bool(data(),k.c_str()))continue;
-                const float dx=u-float(obs_data_get_int(data(),(k+"_x").c_str()));
-                const float dy=v-float(obs_data_get_int(data(),(k+"_y").c_str()));
-                if(i==8 && !obs_data_get_bool(data(),"lcd_enabled"))continue;
-                if(i==9 && !obs_data_get_bool(data(),"logo_lcd"))continue;
-                bool shoulder=i>=4 && i<=7;
-                if(std::abs(dx)>(i==8?120:shoulder?64:i>=9?30:79) ||
-                   std::abs(dy-(shoulder?(i<6?-19:15):0))>(i==8?67:shoulder?17:i>=9?30:79))continue;
-                snapshot();moving=i;offset={dx,dy};
-                obs_data_set_int(data(),"edit_part",i);pickPage(Floating);rebuild();SetCapture(hwnd);return;
-            }
+            if(!candidate)startLayout({u,v});
         } else {
             bool ps=pads110::isPS(data());
             auto nearby=[&](float a,float b){return std::hypot(u-a,v-b)<74;};
@@ -1032,6 +1024,10 @@ struct Editor : MenuText {
         for(auto it=hits.rbegin();it!=hits.rend();++it) {
             Hit hit=*it;
             if(!hit.r.Contains(x,y))continue;
+            if(hit.action>=LayoutToggle){
+                if(y>=56 && y<h-66)layoutAction(hit,x,y);
+                return;
+            }
             if(((hit.action>=TwConnect && hit.action<=TwCancel)||hit.action==LayerRow||hit.action==LayerSwitch||hit.action==Demo||hit.action==FieldClick||hit.action==BadApple||hit.action==Clear)&&(y<56||y>h-64))continue;
             switch(hit.action){
             case FxJump:
@@ -1170,6 +1166,7 @@ struct Editor : MenuText {
                 if(page==Effects)for(int s=0;s<2;s++)for(int id=0;id<=layer_count;id++)
                     for(auto &f:tuneFields)obs_data_unset_user_value(data(),(tunePrefix(s,id)+f.key).c_str());
                 if(page==Display)for(int i=0;i<lcd_count;++i)for(auto suffix:{"on","order"})obs_data_unset_user_value(data(),lcd_key(i,suffix).c_str());
+                if(page==Floating)resetLayout();
                 scroll=0;changed();return;
             case Save:case Load:{
                 bool save=hit.action==Save;
@@ -1204,14 +1201,8 @@ struct Editor : MenuText {
             if(row!=dropRow){dropRow=row;panelRefresh();}
             return;
         }
-        if(moving>=0){
-            auto k=std::string("float_")+parts[moving].id;
-            const int u=int(std::round((x-controller.X)*800/controller.Width-offset.X));
-            const int v=int(std::round((y-controller.Y)*520/controller.Height-offset.Y));
-            obs_data_set_int(data(),(k+"_x").c_str(),std::clamp(u,0,800));
-            obs_data_set_int(data(),(k+"_y").c_str(),std::clamp(v,0,520));
-            schedule();panelRefresh();
-        }else if(drag.action==Scroll){
+        if(moving>=0)moveLayout(x,y);
+        else if(drag.action==Scroll){
             scroll=limit*std::clamp((y-drag.r.Y-scrollGrab)/std::max(.01f,drag.r.Height),0.f,1.f);panelRefresh();
         }else if(drag.prop)slider(drag.prop,x);
     }
@@ -1319,9 +1310,11 @@ INT_PTR CALLBACK dialog(HWND wnd,UINT msg,WPARAM wp,LPARAM lp) {
             SetTextColor(HDC(wp),RGB(243,243,245));SetBkColor(HDC(wp),RGB(40,40,44));return INT_PTR(e->brush);
         case WM_GETDLGCODE:
             if(e->dropdown){SetWindowLongPtrW(wnd,DWLP_MSGRESULT,DLGC_WANTARROWS|DLGC_WANTALLKEYS);return TRUE;}
+            if(e->editingLayout() && e->selectedParts){SetWindowLongPtrW(wnd,DWLP_MSGRESULT,DLGC_WANTARROWS);return TRUE;}
             return FALSE;
         case WM_KEYDOWN:
             if(wp==VK_ESCAPE && e->sampling){ReleaseCapture();return TRUE;}
+            if(e->editingLayout() && !e->dropdown && e->layoutKey(wp))return TRUE;
             if(!e->dropdown && (GetKeyState(VK_CONTROL)&0x8000) && (wp=='Z'||wp=='Y')){
                 e->undoStep(wp=='Y'||(GetKeyState(VK_SHIFT)&0x8000));return TRUE;
             }
@@ -1413,6 +1406,7 @@ INT_PTR CALLBACK dialog(HWND wnd,UINT msg,WPARAM wp,LPARAM lp) {
         case WM_LBUTTONUP:
             if(e->sampling)return TRUE;
             if(GetCapture()==wnd){
+                if(e->moving>=0)e->endLayout();
                 if(e->dragRow>=0){
                     const int id=panel_order(e->data())[lcd_count-1-e->dragRow];
                     if(e->dragRow!=e->dropRow)e->snapshot();
@@ -1423,7 +1417,7 @@ INT_PTR CALLBACK dialog(HWND wnd,UINT msg,WPARAM wp,LPARAM lp) {
                 ReleaseCapture();
             }
             return TRUE;
-        case WM_CAPTURECHANGED:if(e->sampling){e->sampling=false;e->panelRefresh();}e->compare(false);e->submitLast();e->dragRow=e->dropRow=-1;e->moving=-1;e->drag={};return TRUE;
+        case WM_CAPTURECHANGED:if(e->sampling){e->sampling=false;e->panelRefresh();}e->compare(false);e->submitLast();e->dragRow=e->dropRow=-1;e->moving=-1;e->drag={};e->refresh(false);return TRUE;
         case WM_MOUSEWHEEL:{
             e->hideTip();
             POINT at{short(LOWORD(lp)),short(HIWORD(lp))};ScreenToClient(wnd,&at);

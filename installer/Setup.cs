@@ -5,8 +5,8 @@ using System.Reflection;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyVersion("1.5.0.0")]
-[assembly: AssemblyInformationalVersion("1.5.0")]
+[assembly: AssemblyVersion("1.5.1.0")]
+[assembly: AssemblyInformationalVersion("1.5.1")]
 [assembly: AssemblyProduct("Gamepad Overlay")]
 internal static class Setup
 {
