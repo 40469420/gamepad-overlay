@@ -27,7 +27,7 @@ See the [dual-PC guide](docs/dual-pc.txt) for manual addressing, reconnects and 
 
 ## Make it yours
 
-- **Rendering** — Choose Classic, GPU Studio or 3D Studio in **Controller Customizer → Motion & idle → Studio rendering**. The Customizer preview stays in Classic. Click **Apply** and check the OBS canvas for lighting, shadows and reflections.
+- **Rendering** — Choose Classic, GPU Studio or 3D Studio (experimental) in **Controller Customizer → Motion & idle → Studio rendering**. The Customizer preview stays in Classic. Click **Apply** and check the OBS canvas for lighting, shadows and reflections.
 - **Twitch** — Show chat, alerts and channel stats on the LCD while GIFs and Spotify continue playing underneath.
 - **Stick wells** — Set each stick independently. Try Koi Pond, Liquid Mercury or Aurora, then layer trails, radar blips and rim impacts.
 - **Shell and buttons** — Change materials, lighting, button colors, icons and press depth. Add your own animated shell skin.
@@ -46,7 +46,7 @@ Open **Controller Customizer → Canvas & layers** and enable **Floating layout*
 
 For recent button presses, open **LCD displays**, enable the LCD, choose **Custom layers** and enable **Input history**. The newest input has a brighter outline. Eight to ten inputs use two rows, read left to right from the top row.
 
-## 3D Studio
+## 3D Studio (experimental)
 
 Use the full controller shell with Direct3D 11. Floating components use Classic.
 

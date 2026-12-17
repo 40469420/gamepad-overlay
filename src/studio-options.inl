@@ -38,7 +38,7 @@ void studioProperties(obs_properties_t *p){
         auto *menu=obs_properties_add_list(p,key,name,OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
         int i=0;for(auto item:names)obs_property_list_add_int(menu,item,i++);
     };
-    list("studio_mode","OBS renderer (preview stays classic)",{"Classic","GPU Studio","3D Studio"});
+    list("studio_mode","OBS renderer (preview stays classic)",{"Classic","GPU Studio","3D Studio (experimental)"});
     list("studio_profile","Rendering profile",{"Performance","Balanced","Quality","Custom"});
     obs_properties_add_color(p,"studio_sky","Environment color");
     obs_properties_add_path(p,"studio_map","Reflection environment (2:1 PNG)",OBS_PATH_FILE,"PNG (*.png)",nullptr);
