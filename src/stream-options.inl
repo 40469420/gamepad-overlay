@@ -1,31 +1,52 @@
-constexpr const char *widgetKeys[]={"tw_viewers","tw_uptime","tw_follower","tw_sub","tw_custom"};
-constexpr const char *widgetTitles[]={"Live viewers","Stream uptime","Latest follower","Latest subscriber","Custom card"};
+constexpr const char *widgetKeys[]={"tw_viewers","tw_uptime","tw_follower","tw_sub","tw_custom","tw_clock","tw_counter"};
+constexpr const char *widgetTitles[]={"Live viewers","Stream uptime","Latest follower","Latest subscriber","Custom message","Local clock","Counter"};
+constexpr int widgetCount=int(std::size(widgetKeys));
+constexpr const char *reactionKeys[]={"tw_fx_sub","tw_fx_raid","tw_fx_bits","tw_fx_reward"};
+constexpr const char *priorityKeys[]={"tw_priority_sub","tw_priority_raid","tw_priority_bits","tw_priority_reward"};
+static_assert(std::size(priorityKeys)==twitch::ReactionCount);
+static_assert(std::size(reactionKeys)==twitch::ReactionCount);
 struct StreamOptions {
-    LcdLayer placement[5];
+    LcdLayer placement[widgetCount];
     int mode{},font{13},durationChat{20},idle{15},shade{65};
     bool hideCommands{},hideBots{};
     std::wstring ignored;
-    bool enabled{},alerts{},chat{},points{};
-    bool widgets[5]{};
+    bool enabled{},alerts{},chat{},points{},engrave{};
+    bool widgets[widgetCount]{};
+    int reactions[twitch::ReactionCount]{};
+    int priority[twitch::ReactionCount]{};
+    int minRaid{},minBits{},clockStyle{},counterSource{},counterStart{};
+    std::wstring counterLabel;
+    bool reacts()const{return enabled && (chat || points || reactions[0] || reactions[1] || reactions[2]);}
+    bool localCards()const{return widgets[4] || widgets[5] || widgets[6];}
     int interval{},duration{},cooldown{},rewardCooldown{};
     std::wstring reward,title,caption;
     Color color;
 };
 struct StreamView {
+    uint64_t rotationOffset{};
     int card{-1};
     twitch::Chat feed;
     unsigned imageVersion{};
     uint64_t arrived{};
     double chatStart{};
     std::vector<std::pair<std::wstring,std::unique_ptr<Bitmap>>> icons;
-    uint64_t chat{},points{},chatReady{},rewardReady{},end{},sample{},next{};
-    int effect{};
+    uint64_t chat{},serial{},chatReady{},rewardReady{},end{},next{},presses{};
+    Color takeover;
+    std::wstring engraving;
+    float reveal{};
+    int effect{},origin{-1};
+    std::vector<twitch::Trigger> waiting;
     std::wstring title,value;
 };
 std::atomic<uint64_t> sampleStream{},widgetPreviewUntil{};
 std::atomic<int> widgetPreview{-1};
 void streamDefaults(obs_data_t *v){
+    for(auto key:priorityKeys)obs_data_set_default_int(v,key,1);
     obs_data_set_default_int(v,"tw_interval",8);
+    obs_data_set_default_int(v,"tw_fx_reward",4);
+    obs_data_set_default_int(v,"tw_min_raid",1);
+    obs_data_set_default_int(v,"tw_min_bits",1);
+    obs_data_set_default_string(v,"tw_counter_label","COUNT");
     for(auto k:widgetKeys)obs_data_set_default_int(v,(std::string(k)+"_size").c_str(),100);
     obs_data_set_default_int(v,"feed_font",13);
     obs_data_set_default_int(v,"feed_duration",20);
@@ -52,11 +73,27 @@ void streamProperties(obs_properties_t *props){
     toggle("tw_alerts","Follow and subscription alerts");
     toggle("tw_chat","Chat · !pulse, !rainbow, !ice");
     slider("tw_cooldown","Chat cooldown (s)",1,300);
-    toggle("tw_points","Channel point glow");
+    auto menu=[&](const char *key,const char *name,std::initializer_list<const char *> labels){
+        auto m=obs_properties_add_list(p,key,name,OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
+        int id=0;for(auto label:labels)obs_property_list_add_int(m,label,id++);
+    };
+    auto effect=[&](twitch::Reaction kind,const char *label){
+        menu(reactionKeys[kind],label,{"Off","Pulse","Rainbow","Ice","Custom glow"});
+    };
+    effect(twitch::Subscription,"New subscription");
+    toggle("tw_engrave","Engrave subscriber name on left grip");
+    effect(twitch::Raid,"Incoming raid");
+    slider("tw_min_raid","Minimum raid viewers",1,500);
+    effect(twitch::Bits,"Bits");
+    slider("tw_min_bits","Minimum Bits",1,1000);
+    toggle("tw_points","Channel point reactions");
     field("tw_reward","Exact reward title");
-    obs_properties_add_color(p,"tw_color","Reward color");
+    menu("tw_fx_reward","Reward effect",{"Off","Pulse","Rainbow","Ice","Custom glow","Color takeover (#RRGGBB)"});
     slider("tw_reward_wait","Reward cooldown (s)",0,300);
+    obs_properties_add_color(p,"tw_color","Custom glow and fallback color");
     slider("tw_duration","Effect and alert duration (s)",2,30);
+    const char *labels[]={"Subscription priority","Raid priority","Bits priority","Reward priority"};
+    for(int i=0;i<twitch::ReactionCount;++i)menu(priorityKeys[i],labels[i],{"Low","Normal","High"});
     toggle("panel_7_on","Show chat on LCD");
     auto list=obs_properties_add_list(p,"feed_mode","Chat display",OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
     obs_property_list_add_int(list,"Scrolling feed",0);
@@ -69,15 +106,21 @@ void streamProperties(obs_properties_t *props){
     toggle("feed_commands","Hide !commands");
     toggle("feed_bots","Hide common bots");
     field("feed_ignore","Hide usernames (comma separated)");
-    for(int i=0;i<5;++i){
+    for(int i=0;i<widgetCount;++i){
         std::string prefix=widgetKeys[i];
         toggle(widgetKeys[i],widgetTitles[i]);
+        if(i==4){field("tw_title","Card heading");field("tw_caption","Card text");}
+        if(i==5)menu("tw_clock_style","Clock format",{"24 hour","24 hour with seconds","12 hour","12 hour with seconds"});
+        if(i==6){
+            field("tw_counter_label","Counter label");
+            menu("tw_counter_source","Count",{"Manual","A / Cross presses","Face button presses",
+                "Subscriptions","Incoming raids","Bits received","Reward redemptions"});
+            slider("tw_counter_start","Starting value",0,999);
+        }
         slider((prefix+"_size").c_str(),"Size (%)",35,175);
         slider((prefix+"_x").c_str(),"Horizontal position (%)",-50,50);
         slider((prefix+"_y").c_str(),"Vertical position (%)",-50,50);
     }
-    field("tw_title","Card heading");
-    field("tw_caption","Card text");
     slider("tw_interval","Seconds per card",3,60);
     obs_properties_add_group(props,"twitch","Twitch",OBS_GROUP_NORMAL,p);
 }

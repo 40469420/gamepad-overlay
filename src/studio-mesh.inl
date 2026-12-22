@@ -168,14 +168,17 @@ std::shared_ptr<StudioModel> buildStudioModel(Image &source,bool ps){
         int a=int(p.x),b=int(p.y);
         float dx=dist[id(a+8,b)]-dist[id(a-8,b)],dy=dist[id(a,b+8)]-dist[id(a,b-8)];
         float len=std::max(.1f,std::hypot(dx,dy));dx/=len;dy/=len;
-        const float handle=std::clamp((p.y-178.f)/210.f,0.f,1.f);
+        const float t=std::clamp((p.y-178.f)/210.f,0.f,1.f);
+        const float handle=t*t*(3.f-2.f*t);
         const float z0=z[id(a,b)];
-        const float rear=-53.f-29.f*handle-std::min(12.f,dist[id(a,b)]*.32f);
-        constexpr float offsets[]={.1f,-1.2f,-1.f,.8f,5.f,13.f};
-        constexpr float fraction[]={0,.18f,.37f,.45f,.76f,1};
+        // Round the back into the palm instead of ending in a flat plateau.
+        const float depth=std::clamp(dist[id(a,b)]/54.f,0.f,1.f);
+        const float rear=-53.f-(ps?28.f:32.f)*handle-(12.f+5.f*handle)*depth*(2.f-depth);
+        constexpr float offsets[]={.1f,-1.2f,-1.f,.8f,3.f,7.f,13.f};
+        constexpr float fraction[]={0,.18f,.37f,.45f,.70f,.89f,1};
         float d=offsets[ring];
-        if(ring==5)d*=std::max(0.f,1-dist[id(a,b)]/28.f);
-        return vertex(p.x+dx*d,p.y+dy*d,z0+(rear-z0)*fraction[ring],ring==5?12:1,
+        if(ring==6)d*=std::max(0.f,1-dist[id(a,b)]/28.f);
+        return vertex(p.x+dx*d,p.y+dy*d,z0+(rear-z0)*fraction[ring],ring==6?12:1,
                       p.x+dx*8,p.y+dy*8);
     };
     for(int y=0;y<height;y+=cell)for(int x=0;x<width;x+=cell){
@@ -199,18 +202,19 @@ std::shared_ptr<StudioModel> buildStudioModel(Image &source,bool ps){
         segment(x,y,x+cell,y);segment(x+cell,y,x+cell,y+cell);
         segment(x+cell,y+cell,x,y+cell);segment(x,y+cell,x,y);
         if(n<3)continue;
-        auto a=section(poly[0],5),b=section(poly[1],5);
+        auto a=section(poly[0],6),b=section(poly[1],6);
         for(int j=2;j<n;j++){
-            auto c=section(poly[j],5);verts.insert(verts.end(),{a,c,b});b=c;
+            auto c=section(poly[j],6);verts.insert(verts.end(),{a,c,b});b=c;
         }
         for(int j=0;j+1<hits;j+=2){
             auto wall=[&](int k,int ring){
                 auto v=section(edge[k],ring);
-                if(ring==5)v.z-=11.f*256;
+                // Use wall material at the shared back edge (part 12 -> 1).
+                if(ring==6)v.z-=11.f*256;
                 return v;
             };
             auto p=wall(j,0),q=wall(j+1,0);
-            for(int ring=1;ring<=5;ring++){
+            for(int ring=1;ring<=6;ring++){
                 auto r=wall(j+1,ring),s=wall(j,ring);
                 walls.insert(walls.end(),{p,q,r,p,r,s});p=s;q=r;
             }
@@ -286,11 +290,42 @@ std::shared_ptr<StudioModel> buildStudioModel(Image &source,bool ps){
     for(int side=0;side<2;++side){
         const int cx=ps?(side?614:186):(side?573:223);
         const int half=ps?46:55;
+        // The crown is only a few pixels high when pulled. An integer
+        // silhouette leaves single bright teeth above the bumper. Locate
+        // the half-alpha edge at subpixel precision and smooth along it.
+        auto edgeY=[&](int x){
+            int y=53;
+            while(y<105 && !dist[id(x,y)])++y;
+            float a=rgba[4*id(x,y-1)+3],b=rgba[4*id(x,y)+3];
+            return y-.5f+std::clamp((128.5f-a)/std::max(1.f,b-a),0.f,1.f);
+        };
+        // Share the same filtered curve with the pressure strip. Whole-pixel
+        // distance steps are visible as staircases on its long, shallow arc.
+        std::array<float,width> top{};
+        for(int x=cx-half-1;x<=cx+half+1;++x){
+            float &edge=top[x];
+            for(int d=-4;d<=4;++d)edge+=edgeY(x+d)*(5-std::abs(d))/25.f;
+            for(int y=int(edge);y<edge+16;++y){
+                int i=id(x,y);
+                if(!dist[i])continue;
+                float weight=std::clamp((16-dist[i])/6.f,0.f,1.f)*
+                    std::clamp((half-std::abs(x-cx))/5.f,0.f,1.f);
+                float offset=std::max(.5f,y+1.f-edge);
+                float smooth=dist[i]+weight*(offset-dist[i]);
+                map[4*i+3]=BYTE(std::min(255.f,16*smooth+.5f));
+            }
+        }
+        std::array<float,41> crown{};
+        for(int j=0;j<=40;++j){
+            float x=cx+half*(j-20)*.05f-.5f;
+            int ix=int(x);
+            const float a=top[ix],b=top[ix+1];
+            crown[j]=a+(b-a)*(x-ix);
+        }
         auto trigger=[&](int j,int k){
             const float t=(j-20)*.05f;
             const float x=cx+half*t;
-            int y=53;
-            while(y<105 && !dist[id(int(x),y)])++y;
+            const float y=crown[j];
             const float taper=std::sqrt(std::max(0.f,1.f-t*t));
             constexpr float dy[]={5,-4,-8,-10,-9,-4,7,18,5};
             constexpr float depth[]={-18,-21,-27,-46,-62,-71,-74,-40,-18};

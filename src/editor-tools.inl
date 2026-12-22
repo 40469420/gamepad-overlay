@@ -107,6 +107,12 @@ void summary(Graphics &g,float x,float &y,float span){
         for(size_t j=0;j<obs_property_list_item_count(p);++j)if(obs_property_list_item_int(p,j)==obs_data_get_int(v,k))
             line(wide_string(obs_property_list_item_name(p,j)),k[1]=='c'?L"LCD":k[0]=='l'?L"Left well":L"Right well",k[1]=='c'?Display:Wells);
     }
+    if(!obs_data_get_bool(v,"float_layout")){
+        auto s=livingSettings(v);
+        if(s.water)line(s.water==1?L"Koi aquarium":L"Liquid",L"Shell",Appearance);
+        if(s.weather)line(s.weather==1?L"Rain":L"Snow",L"Weather",Appearance);
+        if(s.bounce)line(L"Light from stick wells",std::to_wstring(s.bounce)+L"%",Appearance);
+    }
     for(int i:fxKeys){
         int style=fxRead(v,i)[0];
         if(style)line(wide_string(fxStyles[style]),wide_string(fxNames[pads110::isPS(v)][i]),ButtonFx,i);
@@ -140,8 +146,33 @@ void showTip(){
     hint=wide_string(obs_property_description(hovered));
     const auto type=obs_property_get_type(hovered);
     if(k=="animation_fps")hint+=L"\nLimits redraws. Button presses still update immediately.";
+    if(k=="effect_budget_ms")hint+=L"\nSlows animated well backgrounds when CPU drawing exceeds the target. Button response stays unchanged.";
+    else if(k=="living_water")hint+=L"\nMove either stick to scatter fish or rock the water. Try Clear material for visible hardware.";
+    else if(k=="living_level")hint+=L"\nSets the resting waterline. Stick flicks and button presses send waves across it.";
+    else if(k=="living_weather")hint+=L"\nRain and snow follow the controller tilt. Weather works with or without water.";
+    else if(k=="living_bounce")hint+=L"\nChoose an animated stick style. Its colors and movement light the surrounding shell.";
+    else if(k=="living_links")hint+=L"\nPress buttons in sequence to send a traveling pulse between them.";
+    else if(k=="studio_mode")hint+=L"\nFloating layouts use Classic. Apply sends your preview settings to OBS.";
+    else if(k=="studio_zoom")hint+=L"\nAt 100% the entire shell fits. Higher values may crop the grips.";
+    else if(k=="studio_source")hint+=L"\nGame Capture reflects the OBS layers behind the controller. Put it below the overlay. Hidden inputs stay off.";
+    else if(k=="studio_spill")hint+=L"\nPerimeter and music colors illuminate the shell and stick wells.";
+    else if(k=="well_spread")hint+=L"\nMove a stick toward the rim to send its color across the shell.";
+    else if(k=="input_arrows")hint+=L"\nL and R identify the sticks. A plus sign joins simultaneous presses.";
+    else if(k=="well_mix")hint+=L"\nStick direction selects the pigment. Faster movement releases more.";
+    else if(k=="album_colors")hint+=L"\nUse the current album cover to color the perimeter and stick wells.";
+    else if(k=="studio_perspective")hint+=L"\nSet to zero for an orthographic view without perspective distortion.";
+    else if(k=="music_on")hint+=L"\nWorks with the LCD off. Floating layouts light the stick wells.";
+    else if(k=="music_mix")hint+=L"\nChoose a music-only OBS track to exclude your mic and game.";
+    else if(k=="music_band")hint+=L"\nSplit puts bass on the left, mids in the center and treble on the right.";
+    else if(k=="music_sensitivity")hint+=L"\nRaise for quiet tracks. Lower if the lights stay bright between beats.";
+    else if(k=="music_release")hint+=L"\nShort fades separate beats. Longer fades smooth the glow.";
     else if(k=="trail")hint+=L"\nHow long the stick path stays visible after movement.";
     else if(k=="lcd_mode")hint+=L"\nUse Custom layers to combine GIFs, music, text and more.";
+    else if(k=="tw_clock")hint+=L"\nUses the local Windows clock. Enable the main LCD to show cards.";
+    else if(k=="tw_counter_source")hint+=L"\nButton counts belong to this source. Twitch totals are shared for this sign-in.";
+    else if(k=="tw_interval")hint+=L"\nRotate enabled LCD cards. Alerts and active chat take priority.";
+    else if(k=="tw_fx_bits")hint+=L"\nReconnect Twitch if your previous sign-in lacks Bits access.";
+    else if(k=="tw_fx_reward")hint+=L"\nOnly the exact reward title triggers the selected effect.";
     else if(k=="tune_target")hint+=L"\nChoose a layer to edit for the selected stick or both.";
     else if(k=="shell_clarity")hint+=L"\nHigher values reveal more of the internal hardware.";
     else if(k=="ring_radius")hint+=L"\nVisual guide only. Your game deadzone stays unchanged.";

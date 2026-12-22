@@ -115,7 +115,7 @@ void drawTwitch(Graphics &g,const twitch::Snapshot &s,float x,float &y,float spa
     }else{
         line(L"Connect your Twitch channel",true);
         line(L"Allow read access to chat, follows, subscriptions");
-        line(L"and channel point redemptions for live effects.");
+        line(L"Bits and channel point redemptions.");
         line(L"The overlay cannot post messages.");
         y+=6;
         if(s.status!=L"Disconnected")line(s.status);
@@ -125,6 +125,6 @@ void drawTwitch(Graphics &g,const twitch::Snapshot &s,float x,float &y,float spa
     if(!s.login.empty())return;
     if(!twNotice.empty() && (!setupOpen || !s.code.empty()))line(twNotice);
     y+=10;full(L"Preview 30s without signing in",TwTest);
-    line(L"Preview uses sample events on the main LCD.");
+    line(L"Preview tests the effects below with sample events.");
     y+=8;
 }

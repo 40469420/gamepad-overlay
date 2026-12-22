@@ -51,15 +51,11 @@ void paintPond(Graphics &g,const WellScene &scene,float t,float r,const WellTune
     auto saved=g.Save();g.TranslateTransform(r,r);g.ScaleTransform(r/80,r/80);
     const int count=std::clamp(int(3*tune.density+.5f),1,5);
     for(int i=0;i<count;i++){
-        float a=t*.51f+i*6.283185f/count+.20f*std::sin(.75f*t+i);
-        float orbit=41+10*std::sin(t*.58f+i*3.7f);
-        float x=orbit*std::cos(a),y=orbit*std::sin(a);
-        float dx=x-64*scene.focus.x,dy=y-64*scene.focus.y;
-        float away=std::min(.65f,1000.f/(dx*dx+dy*dy+200))*scene.energy;
-        x+=dx*away;y+=dy*away;
-        float d=std::max(1.f,std::hypot(x,y)/55);
-        koi(g,x/d,y/d,a*57.29578f+90+-57.29578f*std::atan2(5.8f*std::cos(t*.58f+i*3.7f),orbit*(.51f+.15f*std::cos(.75f*t+i)))+away*22*std::sin(a+i),
-            (i==0?57.f:i==1?46.f:38.f)*(count>3?.83f:1),t*5+i*2+scene.energy*2,i%3);
+        const auto &fish=scene.fish[i];
+        float a=i*6.283185f/count;
+        koi(g,scene.stocked?80*fish.pos.x:41*std::cos(a),scene.stocked?80*fish.pos.y:41*std::sin(a),
+            scene.stocked?fish.heading:a*57.29578f+90,
+            (i==0?57.f:i==1?46.f:38.f)*(count>3?.83f:1),fish.phase,i%3);
     }
     for(int i=0;i<4;i++){
         float x=i<2?-53.f+i*21:52.f+(i-2)*14,y=i<2?-35.f-i*23:46.f-(i-2)*22;

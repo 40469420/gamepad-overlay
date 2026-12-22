@@ -3,7 +3,15 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include <array>
 namespace twitch {
+enum Reaction { Subscription, Raid, Bits, Redemption, ReactionCount };
+struct Trigger {
+    uint64_t serial{},time{};
+    Reaction kind{};
+    unsigned amount{};
+    std::wstring reward,input{};
+};
 struct Fragment {std::wstring text,emote;};
 struct Message {
     uint64_t time{};
@@ -19,8 +27,10 @@ struct Snapshot {
     std::wstring code,activation,login;
     uint64_t expires{};
     bool requesting{},live{};
-    std::wstring status=L"Disconnected",follower,subscriber,command,reward;
-    uint64_t followAt{},subAt{},chatAt{},rewardAt{},started{},poll{};
+    std::wstring status=L"Disconnected",follower,subscriber,command;
+    uint64_t followAt{},subAt{},chatAt{},started{},poll{};
+    std::array<uint64_t,ReactionCount> totals{};
+    std::vector<Trigger> recent;
     int viewers=-1;
 };
 Snapshot read();

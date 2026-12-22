@@ -74,16 +74,23 @@ struct StudioFrame {
     Point tilt, light;
     double time{};
     Color accent;
+    Color edgeA,edgeB,dyeA,dyeB;
+    std::array<float,3> energy{};
+    float phase{};
+    bool rainbow{};
     float down[4]{},travel[4]{},direction[4]{},lt{},rt{},lb{},rb{},metal{},stickL{},stickR{};
     float pressure[2]{};
     bool lcd{},deep{},originalPad{};
 };
 
-// All gs_* calls here run on the OBS graphics thread. The worker publishes a
-// matching immutable model and parameters in the same transaction as its image.
+// Each renderer stays in its own graphics context. The live source uses the
+// OBS graphics thread, while the editor owns an isolated offscreen context.
 struct StudioRenderer {
+    std::array<float,5> fittedCamera{};
+    bool fitted{};
     bool tried{},failed{},resolved{};
     uint64_t resolvedSerial{};
+    float cameraScale{1};
     gs_effect_t *fluid{},*surface{};
     gs_texture_t *normals{},*panorama{};
     std::shared_ptr<const StudioSky> currentSky;
@@ -139,6 +146,7 @@ struct StudioRenderer {
             }
         }
         if(f.model!=model){
+            fitted=false;
             if(indices)gs_indexbuffer_destroy(std::exchange(indices,nullptr));
             if(mesh)gs_vertexbuffer_destroy(std::exchange(mesh,nullptr));
             if(normals)gs_texture_destroy(std::exchange(normals,nullptr));
@@ -215,6 +223,8 @@ struct StudioRenderer {
             }
             float rate=std::min(1.17f,float(grid*1.4/hz));
             set(fluid,"dynamics",rate,rate,f.cfg.impulse,f.cfg.damping);
+            float gravity=f.cfg.mode==2?f.cfg.gravity:0.f;
+            set(fluid,"slope",(f.tilt.x+f.cfg.yaw)*gravity,(f.tilt.y+f.cfg.pitch)*gravity,0.f);
             set(fluid,"basin",float(styles[0]),float(styles[1]),2.f/grid,float(1./hz));
             while(gs_effect_loop(fluid,"Draw"))gs_draw_sprite(src,0,2*grid,grid);
             gs_texrender_end(back);
@@ -228,7 +238,7 @@ struct StudioRenderer {
         const float cx=std::cos(yaw),sx=std::sin(yaw),cy=std::cos(pitch),sy=std::sin(pitch);
         const float cr=std::cos(s.roll),sr=std::sin(s.roll);
         float scale=.936f;
-        for(auto p:model->outline)for(float z:{0.f,-94.f}){
+        for(auto p:model->outline)for(float z:{0.f,-102.f}){
             const float x=p.x*cx+z*sx,z1=z*cx-p.x*sx;
             const float y=p.y*cy+z1*sy,w=1.f-(z1*cy-p.y*sy)*s.perspective;
             const float nx=std::abs(x*cr-y*sr)/391.f,ny=std::abs(y*cr+x*sr)/251.f;
@@ -245,7 +255,7 @@ struct StudioRenderer {
         while(gs_effect_loop(surface,"Resolve"))gs_draw_sprite(texture,0,width,height);
         gs_matrix_pop();
     }
-    bool draw(const StudioFrame &f,gs_texture_t *image,float alpha,float drift,uint64_t serial){
+    bool draw(const StudioFrame &f,gs_texture_t *image,float alpha,float drift,uint64_t serial,gs_texture_t *game=nullptr){
         if(!f.cfg.mode || !f.model || !init())return false;
         // Program and preview can draw the same completed image repeatedly.
         // Reuse the offscreen mesh only until the worker publishes a change.
@@ -275,8 +285,17 @@ struct StudioRenderer {
         y=std::clamp(y,spatial?-2.8f:-1.25f,spatial?2.8f:1.25f);
         set(fx,"camera",std::cos(s.roll),std::sin(s.roll),s.perspective);
         set(fx,"finish",s.rough,s.reflection,s.grain,f.metal);
+        set(fx,"coating",spatial?s.shellFinish:0,spatial?s.gripFinish:0,spatial?s.keyFinish:0,spatial?s.screenFinish:0);
+        set(fx,"glassDepth",spatial?s.glass:0.f,spatial?s.recess:0.f,0.f);
         float cs=std::cos(s.azimuth),sn=std::sin(s.azimuth);
-        set(fx,"lamp",cs*f.light.x-sn*f.light.y,sn*f.light.x+cs*f.light.y,s.strength,s.shadows);
+        const float lx=cs*f.light.x-sn*f.light.y,ly=sn*f.light.x+cs*f.light.y;
+        set(fx,"lamp",lx,ly,s.strength,s.shadows);
+        // Compose the light and environment rotations once per frame.
+        const float a=s.rotation*6.2831853f;
+        const float u=lx*std::cos(a)+ly*std::sin(a),v=ly*std::cos(a)-lx*std::sin(a);
+        set(fx,"studioAxes",u,v,-v,u);
+        const float yaw=spatial?x*.22f:0.f,pitch=spatial?y*.22f:0.f;
+        set(fx,"rotationCS",std::cos(yaw),std::cos(pitch),std::sin(yaw),std::sin(pitch));
         set(fx,"rig",std::tan(s.elevation),s.softness,s.rotation,std::cos(s.elevation));
         set(fx,"directions",f.direction[0],f.direction[1],f.direction[2],f.direction[3]);
         set(fx,"switches",f.lb,f.rb,f.stickL,f.stickR);
@@ -288,11 +307,23 @@ struct StudioRenderer {
         auto *caps=model->caps;
         set(fx,"capAB",caps[0].x,caps[0].y,caps[1].x,caps[1].y);
         set(fx,"capXY",caps[2].x,caps[2].y,caps[3].x,caps[3].y);
+        set(fx,"assembly",spatial?s.explode:0.f,spatial?s.caps:0.f,spatial?float(s.environment):0.f);
         set(fx,"triggers",f.lt,f.rt,ps?623.f:589.f,ps?27.5f:26.5f);
         set(fx,"pressure",f.pressure[0],f.pressure[1],ps?186.f:223.f,ps?614.f:573.f);
         auto color4=[&](const char *key,Color c){set(fx,key,c.GetR()/255.f,c.GetG()/255.f,c.GetB()/255.f,1);};
         color4("glow",f.accent);color4("sky",s.sky);
-        set(fx,"scene",.5f/s.grid,1.f/s.grid,float(std::fmod(f.time,4096.)),spatial?fit(s,x*.22f,y*.22f):1.f);
+        sampler(fx,"gameFeed",game?game:normals);
+        set(fx,"detail",s.prints,s.scratches,s.flakes,s.rubber);
+        set(fx,"optics",game?s.live:0,s.spill,float(f.rainbow),f.phase);
+        set(fx,"powerRGB",f.energy[0],f.energy[1],f.energy[2]);
+        color4("edgeA",f.edgeA);color4("edgeB",f.edgeB);
+        color4("dyeA",f.dyeA);color4("dyeB",f.dyeB);
+        const std::array<float,5> pose{yaw,pitch,s.roll,s.perspective,s.zoom};
+        if(!spatial){cameraScale=1.f;fitted=false;}
+        else if(!fitted || pose!=fittedCamera){
+            cameraScale=fit(s,yaw,pitch);fittedCamera=pose;fitted=true;
+        }
+        set(fx,"scene",.5f/s.grid,1.f/s.grid,float(std::fmod(f.time,4096.)),cameraScale);
         // Isolate the depth attachment from the OBS scene at every profile,
         // including the native-size Performance pass.
         if(spatial){

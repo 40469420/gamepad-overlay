@@ -11,7 +11,7 @@ struct Track {
     std::wstring title, artist;
     std::vector<unsigned char> cover;
     double progress{}, duration{};
-    bool playing{}, from_window{};
+    bool playing{};
     std::wstring status{L"Finding Spotify..."};
 };
 

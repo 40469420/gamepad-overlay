@@ -2,6 +2,24 @@
 // Overlay and never writes to the live source until the dialog is accepted.
 namespace customizer {
 using Str=std::wstring;
+std::vector<Str> searchWords(const Str &query){
+    std::vector<Str> words;
+    for(size_t i=query.find_first_not_of(L" \t");i!=Str::npos;){
+        auto end=query.find_first_of(L" \t",i);
+        words.push_back(query.substr(i,end-i));
+        i=query.find_first_not_of(L" \t",end);
+    }
+    return words;
+}
+bool matchesSetting(const Str &label,const std::vector<Str> &words){
+    return std::all_of(words.begin(),words.end(),[&](const Str &word){
+        return StrStrIW(label.c_str(),word.c_str())!=nullptr;
+    });
+}
+int cameraAngle(int start,float delta,int limit,bool snap){
+    float angle=start+delta/5.f;
+    return std::clamp(snap?5*int(std::round(angle/5)):int(std::round(angle)),-limit,limit);
+}
 using Data=std::unique_ptr<obs_data_t,decltype(&obs_data_release)>;
 Data copy(obs_data_t *from=nullptr) {
     Data result(obs_data_create(),obs_data_release);
@@ -24,34 +42,67 @@ Data copy(obs_data_t *from=nullptr) {
 }
 Data shareablePreset(obs_data_t *from) {
     auto result=copy(from);
+    obs_data_unset_user_value(result.get(),"studio_source");
+    obs_data_unset_user_value(result.get(),"tw_counter_label");
+    obs_data_unset_user_value(result.get(),"tw_counter_start");
     if(obs_data_get_int(result.get(),"slot")==padlink::remote)obs_data_unset_user_value(result.get(),"slot");
-    for (auto key : {"skin","studio_map","lcd_gif","logo_gif","boot_file","panel_png","lcd_text","tw_on","tw_client","tw_reward","tw_title","tw_caption","tw_custom","feed_ignore","panel_7_on"})
+    for (auto key : {"skin","studio_map","studio_emblem","studio_engrave","lcd_gif","logo_gif","boot_file","panel_png","lcd_text","tw_on","tw_client","tw_reward","tw_title","tw_caption","tw_custom","feed_ignore","panel_7_on"})
         obs_data_unset_user_value(result.get(),key);
     for (auto key : icon_keys) obs_data_unset_user_value(result.get(),key);
-    // Old scenes can also carry paths for retired options.
+    // Styling uses numbers and flags. Retired fields may contain free text
+    // or nested account data, even without a recognizable file path.
+    std::vector<std::string> omit;
     for(auto *item=obs_data_first(result.get());item;obs_data_item_next(&item)){
-        if(obs_data_item_gettype(item)!=OBS_DATA_STRING)continue;
-        const char *value=obs_data_item_get_string(item);
-        if(value && (strchr(value,'/') || strchr(value,'\\')))
-            obs_data_item_set_string(&item,"");
+        auto type=obs_data_item_gettype(item);
+        if(type!=OBS_DATA_NUMBER && type!=OBS_DATA_BOOLEAN && obs_data_item_has_user_value(item))
+            omit.emplace_back(obs_data_item_get_name(item));
     }
+    for(auto &key:omit)obs_data_unset_user_value(result.get(),key.c_str());
     return result;
+}
+struct PresetAsset {const char *key;const wchar_t *label;};
+constexpr PresetAsset presetAssets[]={
+    {"skin",L"Shell skin"},{"studio_map",L"Reflection environment"},
+    {"lcd_gif",L"LCD animation"},{"logo_gif",L"Logo animation"},
+    {"boot_file",L"Startup animation"},{"panel_png",L"LCD logo"},
+    {"icon_a",L"A / Cross icon"},{"icon_b",L"B / Circle icon"},
+    {"icon_x",L"X / Square icon"},{"icon_y",L"Y / Triangle icon"},
+    {"studio_emblem",L"Engraved logo"}
+};
+std::vector<Str> missingMedia(obs_data_t *preset){
+    std::vector<Str> missing;
+    for(auto &asset:presetAssets){
+        auto raw=obs_data_get_string(preset,asset.key);
+        if(!raw || !*raw)continue;
+        auto path=wide_string(raw);
+        auto attr=GetFileAttributesW(path.c_str());
+        if(attr==INVALID_FILE_ATTRIBUTES || (attr&FILE_ATTRIBUTE_DIRECTORY))
+            missing.emplace_back(asset.label);
+    }
+    return missing;
 }
 std::string utf8(const Str &s) {
     std::string result(WideCharToMultiByte(CP_UTF8,0,s.data(),int(s.size()),nullptr,0,nullptr,nullptr),0);
     WideCharToMultiByte(CP_UTF8,0,s.data(),int(s.size()),result.data(),int(result.size()),nullptr,nullptr);
     return result;
 }
+#include "preset-pack.inl"
 #include "looks.inl"
 #include "well-themes.inl"
 constexpr UINT previewReady=WM_APP+151;
+#include "studio-preview.inl"
 struct Preview {
     std::mutex mutex;
     std::condition_variable wake;
     Data pending{nullptr,obs_data_release};
+    std::vector<Str> missing;
+    bool checkedMedia{};
     Point tilt{};
     std::vector<BYTE> pixels;
     bool stop{},connected{},failed{},dirty{},paused{},still{},fresh{};
+    int rendererMode{};
+    double renderMs{};
+    PreviewCamera camera;
     HWND target{};
     // Called under mutex. Coalesce frames until the UI consumes the latest one.
     void notify(){
@@ -73,6 +124,9 @@ struct Preview {
         try {
             auto o=std::make_unique<Overlay>();
             o->previewOnly=true;
+            o->studioPreview=true;
+            o->thumbnailOnly=still;
+            StudioPreview studio;
             auto last=Clock::now(),next=last;
             for (;;) {
                 Data changes(nullptr,obs_data_release);
@@ -84,6 +138,11 @@ struct Preview {
                     changes=std::move(pending);
                 }
                 if(changes){
+                    if(still){
+                        auto issues=missingMedia(changes.get());
+                        std::lock_guard guard(mutex);
+                        missing=std::move(issues);checkedMedia=true;notify();
+                    }
                     update(o.get(),changes.get());
                     if(obs_data_has_user_value(changes.get(),"fx_demo")){
                         o->demoButton=fxSelected(changes.get());
@@ -100,11 +159,14 @@ struct Preview {
                 }
                 auto now=Clock::now();
                 syncLayout(*o);
+                if(!o->studioRequested)studio.release();
+                o->studioReady=o->studioRequested && studio.ready();
+                const auto drawStart=Clock::now();
                 advance_overlay(*o,std::min(.1f,std::chrono::duration<float>(now-last).count()));
                 last=now;
                 next=now+std::chrono::microseconds(33333);
                 if(!o->frame_dirty && !o->transformDirty)continue;
-                const bool paint=std::exchange(o->frame_dirty,false);
+                bool paint=std::exchange(o->frame_dirty,false);
                 o->transformDirty=false;
                 if(paint){
                     // The UI, producer and pending frame rotate three buffers.
@@ -112,10 +174,22 @@ struct Preview {
                     o->pixels.resize(width*height*4);
                     paint_frame(*o);
                 }
+                if(o->useStudio && !studio.draw(*o,paint)){
+                    // The Classic path also supplies the wells normally painted by the GPU.
+                    o->studioReady=false;o->useStudio=false;
+                    paint_frame(*o);
+                    paint=true;
+                }
                 std::lock_guard guard(mutex);
                 connected=o->connected;
-                tilt=o->tilt;
-                if(paint){pixels.swap(o->pixels);fresh=true;}
+                tilt=o->useStudio?Point{}:o->tilt;
+                int mode=o->useStudio?o->settings.studio.mode:0;
+                double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-drawStart).count();
+                renderMs=mode!=rendererMode?0:renderMs?renderMs*.90+elapsed*.10:elapsed;
+                rendererMode=mode;
+                camera=o->useStudio?studio.camera:PreviewCamera{};
+                if(o->useStudio){pixels.swap(studio.image);fresh=true;}
+                else if(paint){pixels.swap(o->pixels);fresh=true;}
                 notify();
                 if(still)return;
             }
@@ -128,19 +202,25 @@ struct Preview {
     }
 };
 
-enum Page {Appearance,Buttons,ButtonFx,Wells,Effects,Rim,Display,Lighting,Floating,Idle,Twitch,Presets,Pins,Active,Count};
+enum Page {Appearance,Buttons,ButtonFx,Wells,Effects,Rim,Display,Lighting,Floating,StudioPage,Idle,Twitch,Presets,Pins,Active,Count};
 constexpr const wchar_t *names[]={L"Appearance",L"Buttons",L"Button effects",L"Stick wells",L"Stick effects",L"Rim impact",
-    L"LCD displays",L"Lighting",L"Canvas & layers",L"Motion & idle",L"Twitch",L"Presets",L"Favorites",L"Active effects"};
+    L"LCD displays",L"Lighting",L"Canvas & layers",L"3D Studio",L"Motion & idle",L"Twitch",L"Presets",L"Favorites",L"Active effects"};
 constexpr const wchar_t *icons[]={L"\uE790",L"\uE7FC",L"\uE945",L"\uECCA",L"\uE945",L"\uE81E",L"\uE7F4",
-    L"\uE706",L"\uE8FD",L"\uE708",L"\uE714",L"\uE8B7",L"\uE734",L"\uE9D9"};
+    L"\uE706",L"\uE8FD",L"\uE809",L"\uE708",L"\uE714",L"\uE8B7",L"\uE734",L"\uE9D9"};
+static_assert(std::size(icons)==Count && std::size(names)==Count);
 int category(const std::string &group,const std::string &k) {
-    if(k=="key_angle" || k=="tilt_glint")return Lighting;
+    if(k=="key_angle" || k=="tilt_glint" || k.find("music_")==0)return Lighting;
     if(k=="pad_design" || k=="letter_style" || k=="cap_finish" || k.find("part_")==0)return Buttons;
     if(group=="button_fx")return ButtonFx;
-    if(group=="twitch")return Twitch;
+    if(group=="twitch"){
+        if(k.rfind("tw_clock",0)==0 || k.rfind("tw_counter",0)==0 || k.rfind("tw_custom",0)==0 ||
+           k=="tw_title" || k=="tw_caption" || k=="tw_interval")return Display;
+        return Twitch;
+    }
     if(group=="display") return Display;
-    if(group=="activity") return Idle;
+    if(group=="activity") return k.rfind("studio_",0)==0?StudioPage:Idle;
     if(group=="float_layout") return Floating;
+    if(k=="well_mix" || k=="well_spread" || k.find("well_ink_")==0)return Wells;
     if(group=="stick_rim_impact") return Rim;
     if(group=="sticks") return k=="left"||k=="right"||k=="left_void"||k=="right_void" || k.find("well_left_")==0 || k.find("well_right_")==0 ? Wells:Effects;
     if(k.find("face_")!=std::string::npos || k.find("icon")!=std::string::npos) return Buttons;
@@ -153,7 +233,7 @@ constexpr const wchar_t *linkTargets[]={
     L"https://github.com/40469420/gamepad-overlay",L"https://x.com/Machixo",L"https://stick.adderall.pro"
 };
 enum Action {TransferTheme,ResetMapping,ShowPairing,ForgetPairing,TwConnect,TwForget,TwTest,TwActivate,TwCopy,TwRenew,TwRegister,TwPaste,TwCancel,FxJump,SelectFxColor,FxPick,FxDemo,FxCopy,FxPaste,FxGroup,FxClear,FxClearGroup,TuneView,TuneReset,OpenLink,ReleasePage,Scope,Nav,LayerRow,LayerSwitch,Demo,FieldClick,Clear,BadApple,Zoom,Background,Undo,Redo,Compare,Fold,Hex,Dropper,Swatch,Builtin,UsePreset,DiscardPreset,Reset,Apply,Cancel,Save,Load,Canvas,Scroll,
-    LayoutToggle,LayoutSnap,LayoutRow,LayoutLock,LayoutShow,LayoutGroup,LayoutSplit,LayoutRaise,LayoutLower,LayoutAlign,LayoutSize,LayoutAngle,LayoutReset};
+    ExportPack,CameraView,LayoutToggle,LayoutSnap,LayoutRow,LayoutLock,LayoutShow,LayoutGroup,LayoutSplit,LayoutRaise,LayoutLower,LayoutAlign,LayoutSize,LayoutAngle,LayoutReset};
 struct Hit {RectF r; Action action; int index{}; obs_property_t *prop{};};
 constexpr DWORD fg=0xfff2f2f4, muted=0xffaaaab0, border=0xff39393e, dark=0xff171719;
 void box(Graphics &g,RectF r,DWORD fill,float radius=6) {
@@ -193,6 +273,7 @@ struct Editor : MenuText {
     std::vector<Data> history;
     std::unique_ptr<obs_properties_t,decltype(&obs_properties_destroy)> props{customizer_fields(),obs_properties_destroy};
     Preview preview;
+    PreviewCamera shownCamera;
     std::vector<BYTE> shown;
     HDC back{};
     HBITMAP buffer{};
@@ -223,6 +304,7 @@ struct Editor : MenuText {
     float scale=1,w=1180,h=740,side=222,right=394,scroll{},limit{},zoom=1;
     RectF viewport,controller;
     Hit drag{};
+    int startYaw{},startPitch{};
     int dragRow{-1},dropRow{-1};
     float listY{};
     FxValues clipboard{};
@@ -285,15 +367,21 @@ struct Editor : MenuText {
         panelRefresh();
     }
     int wheelRemainder{};
+    bool selectedItem(obs_property_t *p,int i){
+        const char *key=obs_property_name(p);
+        if(obs_property_list_format(p)==OBS_COMBO_FORMAT_STRING)
+            return !strcmp(obs_property_list_item_string(p,i),obs_data_get_string(data(),key));
+        return obs_property_list_item_int(p,i)==obs_data_get_int(data(),key);
+    }
     void openList(Hit hit){
+        if(!strcmp(obs_property_name(hit.prop),"studio_source"))reflectionChoices(hit.prop);
         wheelRemainder=0;
         total=int(obs_property_list_item_count(hit.prop));
         if(!total)return;
         dropdown=hit.prop;
         selected=-1;
-        const auto value=obs_data_get_int(data(),obs_property_name(dropdown));
         for(int i=0;i<total;++i)
-            if(obs_property_list_item_int(dropdown,i)==value)selected=i;
+            if(selectedItem(dropdown,i))selected=i;
         const float below=h-74-hit.r.GetBottom(),above=hit.r.Y-61;
         const bool up=below<total*rowHeight+14 && above>below;
         rows=std::clamp(int(((up?above:below)-14)/rowHeight),1,total);
@@ -338,6 +426,10 @@ struct Editor : MenuText {
         closeList();
         if(!p||index<0||index>=total||index==selected)return;
         snapshot();
+        if(obs_property_list_format(p)==OBS_COMBO_FORMAT_STRING){
+            obs_data_set_string(data(),obs_property_name(p),obs_property_list_item_string(p,index));
+            changed();return;
+        }
         auto option=obs_property_list_item_int(p,index);
         int id=fxSelected(data());
         if(fxKey(id,fxFields[0])==obs_property_name(p) && (option==Depress || option==Spring)){
@@ -346,6 +438,7 @@ struct Editor : MenuText {
                 obs_data_set_int(data(),depth.c_str(),obs_data_get_int(data(),"press_depth"));
         }
         setNumber(obs_property_name(p),option);
+        focusWidget(obs_property_name(p));
         changed();
     }
     void scrollList(int delta,float x,float y){
@@ -466,15 +559,18 @@ struct Editor : MenuText {
         controller={side+(mid-800*factor)/2,(h-64-520*factor)/2,800*factor,520*factor};
         const DWORD ink=background==1?dark:fg;
         {
-            Point t;bool failed,connected;
+            Point t;bool failed,connected;int mode;double renderMs;
             {
                 std::lock_guard guard(preview.mutex);
                 if(std::exchange(preview.fresh,false))shown.swap(preview.pixels);
                 preview.dirty=false;
                 t=preview.tilt;failed=preview.failed;connected=preview.connected;
+                mode=preview.rendererMode;
+                renderMs=preview.renderMs;
+                shownCamera=preview.camera;
             }
             if(!shown.empty()) {
-                Bitmap image(800,520,3200,PixelFormat32bppARGB,shown.data());
+                Bitmap image(800,520,3200,mode?PixelFormat32bppPARGB:PixelFormat32bppARGB,shown.data());
                 auto saved=g.Save();
                 g.ResetTransform();
                 g.SetInterpolationMode(InterpolationModeBilinear);
@@ -493,6 +589,19 @@ struct Editor : MenuText {
             } else text(g,failed?L"Preview unavailable":L"Preparing preview…",viewport,15,ink,false,true);
             box(g,{w-right-126,26,8,8},connected?0xff7cdaae:0xff888891,4);
             text(g,connected?L"Connected":L"Disconnected",{w-right-110,14,108,31},13,ink);
+            if(page==StudioPage && mode && mid>425){
+                wchar_t timing[96];
+                if(renderMs>0)swprintf_s(timing,L"Preview render %.1f ms   ·   Right-click to change finish",renderMs);
+                else swprintf_s(timing,L"Right-click the shell, grips, buttons or LCD to change finish");
+                text(g,timing,{side+19,67,mid-40,22},12,background==1?dark:muted);
+            }
+            if(mode)
+                text(g,mode==2 && page==StudioPage && !comparing && mid>475?L"3D Studio   ·   Drag to rotate   ·   Shift snaps to 5°":
+                     mode==2 && page==StudioPage && !comparing && mid>390?L"3D Studio   ·   Drag to rotate":
+                     mode==2?L"3D Studio":L"GPU Studio",{side+19,44,mid-32,21},13,background==1?dark:muted);
+            else if(!mode && !shown.empty() && !comparing && obs_data_get_int(data(),"studio_mode"))
+                text(g,obs_data_get_bool(data(),"float_layout")?L"Classic  /  Floating layout":L"Classic preview",
+                     {side+19,44,mid-44,21},13,background==1?dark:muted);
         }
         if(editingLayout())drawLayout(g);
         text(g,comparing?L"Original":L"Live preview",{side+19,13,171,34},19,ink,true);
@@ -551,6 +660,7 @@ struct Editor : MenuText {
             }
             text(g,s,{x,y,span-31,28},13,muted,true);y+=34;
         };
+        const auto words=searchWords(query);
         const bool compactFx=page==ButtonFx && query.empty();
         const bool layersPanel=page==Floating && query.empty();
         if(layersPanel){drawLayersPanel(g,x,y,span);++count;}
@@ -575,16 +685,25 @@ struct Editor : MenuText {
                 text(g,name,{r.X+38,r.Y,cell-39,38},13,fg,selected);
                 if(r.GetBottom()>56 && r.Y<h-64)hits.push_back({r,Builtin,i});
             }
-            y+=182;
+            y+=44*((std::size(looks)+1)/2)+6;
             button(g,{x,y,cell,36},L"Save JSON",Save);
             button(g,{x+cell+8,y,cell,36},L"Browse JSON",Load);
             y+=46;
+            button(g,{x,y,span,36},L"Export portable folder",ExportPack);
+            y+=46;
             if(candidate && thumbnail){
                 text(g,candidateName,{x,y,span,30},14,fg,true);y+=34;
+                std::lock_guard guard(thumbnail->mutex);
+                if(!thumbnail->missing.empty()){
+                    text(g,L"Missing media",{x,y,span,24},14,0xffffc477,true);y+=25;
+                    for(auto &label:thumbnail->missing){
+                        text(g,label,{x+8,y,span-8,22},13,fg);y+=22;
+                    }
+                    y+=6;
+                }
                 float ht=span*.65f;
                 box(g,{x,y,span,ht},0xff141418);
                 {
-                    std::lock_guard guard(thumbnail->mutex);
                     if(!thumbnail->pixels.empty()){
                         Bitmap pic(800,520,3200,PixelFormat32bppARGB,thumbnail->pixels.data());
                         g.DrawImage(&pic,RectF(x,y,span,ht));
@@ -592,7 +711,8 @@ struct Editor : MenuText {
                 }
                 y+=ht+10;
                 button(g,{x,y,span*.48f,36},L"Dismiss",DiscardPreset);
-                button(g,{x+span*.51f,y,span*.49f,36},L"Load preset",UsePreset,0,true);y+=44;
+                if(thumbnail->checkedMedia)button(g,{x+span*.51f,y,span*.49f,36},L"Load preset",UsePreset,0,true);
+                y+=44;
             }
             ++count;
         }
@@ -617,18 +737,21 @@ struct Editor : MenuText {
             y+=44;
         }
         if(!compactFx && !layersPanel)for(auto &f:fields) {
-            if(f.page==Twitch && twState.login.empty())continue;
             if(!f.visible || (query.empty() && page!=Pins && f.page!=page)) continue;
             if(query.empty() && page==Pins && !pinned(obs_property_name(f.prop)))continue;
             auto *p=f.prop;
             const char *key=obs_property_name(p);
-            if(f.page==Twitch){
+            if(f.page==Twitch || f.page==Display){
                 bool hide=false;
                 for(auto prefix:widgetKeys){
                     const std::string start=std::string(prefix)+"_";
                     if(!strncmp(key,start.c_str(),start.size())&&!obs_data_get_bool(data(),prefix))hide=true;
                 }
                 if(!strncmp(key,"feed_",5)&&!obs_data_get_bool(data(),"panel_7_on"))hide=true;
+                if(!strcmp(key,"tw_min_raid") && !obs_data_get_int(data(),"tw_fx_raid"))hide=true;
+                if(!strcmp(key,"tw_min_bits") && !obs_data_get_int(data(),"tw_fx_bits"))hide=true;
+                if((!strcmp(key,"tw_reward") || !strcmp(key,"tw_fx_reward") || !strcmp(key,"tw_reward_wait"))
+                    && !obs_data_get_bool(data(),"tw_points"))hide=true;
                 if((!strcmp(key,"tw_title")||!strcmp(key,"tw_caption"))&&!obs_data_get_bool(data(),"tw_custom"))hide=true;
                 if(hide)continue;
             }
@@ -638,19 +761,35 @@ struct Editor : MenuText {
             auto type=obs_property_get_type(p);
             Str group=f.section;
             if(!query.empty() || page==Pins){
-                Str term=Str(names[f.page])+L" "+name;
-                if(!query.empty() && !StrStrIW(term.c_str(),query.c_str()))continue;
+                if(!query.empty() && !matchesSetting(Str(names[f.page])+L" "+f.section+L" "+name+L" "+wide_string(key),words))continue;
                 group=names[f.page];
             } else if(f.page==Effects) group=type==OBS_PROPERTY_BOOL || tuning?L"":L"Shared trail and radius";
             else if(f.page==Twitch){
                 if(!strcmp(key,"tw_on"))group=L"Connection";
                 else if(!strcmp(key,"tw_chat"))group=L"Viewer effects";
+                else if(!strcmp(key,"tw_fx_sub"))group=L"Controller reactions";
+                else if(!strcmp(key,"tw_priority_sub"))group=L"Reaction queue";
                 else if(!strcmp(key,"panel_7_on"))group=L"LCD chat";
                 else if(!strcmp(key,"tw_viewers"))group=L"LCD rotation";
                 else group=previous;
             }
-            else if(f.page==Idle){
+            else if(f.page==Lighting){
+                if(!strncmp(key,"music_",6))group=L"Music";
+                else if(!strcmp(key,"reactive_shell") || !strcmp(key,"rgb_edge") ||
+                        !strncmp(key,"edge_",5) || !strcmp(key,"perimeter_mode"))group=L"Shell lighting";
+                else group=L"Highlights";
+            }
+            else if(f.page==Idle || f.page==StudioPage){
                 if(!strcmp(key,"studio_mode"))group=L"Studio rendering";
+                else if(!strcmp(key,"studio_explode"))group=L"Components and engraving";
+                else if(!strcmp(key,"studio_environment"))group=L"Lighting environment";
+                else if(!strcmp(key,"studio_shell"))group=L"Component finishes";
+                else if(!strcmp(key,"studio_screen"))group=L"LCD and wells";
+                else if(!strcmp(key,"studio_yaw"))group=L"Camera";
+                else if(!strcmp(key,"studio_sky"))group=L"Environment and finish";
+                else if(!strcmp(key,"studio_prints"))group=L"Surface detail";
+                else if(!strcmp(key,"studio_key"))group=L"Light and shadows";
+                else if(!strcmp(key,"studio_grid") || !strcmp(key,"studio_impulse"))group=L"Liquid simulation";
                 else if(!strcmp(key,"animation_fps"))group=L"Performance";
                 else if(!strcmp(key,"press_travel"))group=L"Button travel";
                 else if(!strcmp(key,"gyro_tilt"))group=L"Controller tilt";
@@ -659,9 +798,17 @@ struct Editor : MenuText {
                 else if(!strcmp(key,"input_heat"))group=L"Heatmap";
                 else group=previous;
             }
-            else if(f.page==Appearance)group=std::string(key)=="layout" || std::string(key)=="slot" || std::string(key)=="hide"?L"Controller":L"Shell";
+            else if(f.page==Appearance){
+                if(!strncmp(key,"living_",7))group=L"Living environments";
+                else group=std::string(key)=="layout" || std::string(key)=="slot" || std::string(key)=="hide"?L"Controller":L"Shell";
+            }
             if(f.page==Display && query.empty() && page!=Pins){
-                if(!strcmp(key,"panel_boot"))group=L"Startup and idle";
+                if(!strncmp(key,"tw_",3))group=L"Widgets and rotation";
+                else if(!strcmp(key,"glass_on"))group=L"LCD glass";
+                else if(previous==L"LCD glass" && strncmp(key,"glass_",6) && strcmp(key,"panel_boot"))group=L"Media and text";
+                else if(!strcmp(key,"input_count"))group=L"Input history";
+                else if(!strncmp(key,"album_",6))group=L"Album art";
+                else if(!strcmp(key,"panel_boot"))group=L"Startup and idle";
                 else if(!strcmp(key,"logo_lcd"))group=L"Controller logo";
                 else group=previous.empty()?L"LCD content":previous;
             }
@@ -669,6 +816,17 @@ struct Editor : MenuText {
             if(collapsed){++count;continue;}
             if(pinned(key) && page!=Pins)name=L"\u2605 "+name;
             ++count;
+            if(!strcmp(key,"studio_yaw") && page==StudioPage && query.empty()){
+                const float cell=(span-12)/4;
+                const wchar_t *views[]={L"Left",L"Front",L"Right",L"Reset"};
+                for(int i=0;i<4;++i){
+                    bool selected=i<3 && obs_data_get_int(data(),"studio_yaw")==20*(i-1)
+                        && obs_data_get_int(data(),"studio_pitch")== (i==1?0:-12)
+                        && !obs_data_get_int(data(),"studio_roll");
+                    button(g,{x+(cell+4)*i,y,cell,31},views[i],CameraView,i,selected);
+                }
+                y+=40;
+            }
             if(!strcmp(key,"skin_map")){
                 text(g,L"Shell texture",{x,y,span-106,30},14,fg,true);
                 button(g,{x+span-104,y,104,30},L"Reset map",ResetMapping);
@@ -783,7 +941,8 @@ struct Editor : MenuText {
             Str value;
             if(type==OBS_PROPERTY_LIST) {
                 for(size_t j=0;j<obs_property_list_item_count(p);++j)
-                    if(obs_property_list_item_int(p,j)==obs_data_get_int(data(),key))value=wide_string(obs_property_list_item_name(p,j));
+                    if(selectedItem(p,int(j)))value=wide_string(obs_property_list_item_name(p,j));
+                if(value.empty() && !strcmp(key,"studio_source"))value=L"Source unavailable";
                 const bool opened=dropdown==p;
                 if(opened){
                     box(g,r,0xff898990);
@@ -855,7 +1014,7 @@ struct Editor : MenuText {
         if(updateAvailable)button(g,{13,h-110,side-26,33},L"Update available",ReleasePage);
         box(g,{0,h-64,w,64},dark,0);
         box(g,{0,h-64,w,1},border,0);
-        if(page<Presets && query.empty() && (page!=Twitch || !twitch::read().login.empty()))button(g,{16,h-49,125,35},page==ButtonFx?L"Reset button FX":L"Reset section",Reset);
+        if(page<Presets && query.empty())button(g,{16,h-49,125,35},page==ButtonFx?L"Reset button FX":L"Reset section",Reset);
         else text(g,L"Gamepad Overlay",{17,h-49,130,35},13,muted,true);
         button(g,{151,h-49,73,35},L"Undo",Undo);
         button(g,{231,h-49,73,35},L"Redo",Redo);
@@ -867,15 +1026,29 @@ struct Editor : MenuText {
         button(g,{w-115,h-49,98,35},L"Apply",Apply,0,true);
         if(dropdown)drawList(g);
     }
-    std::string file(bool save=false,bool preset=false,bool png=false) {
+    std::string file(bool save=false,bool preset=false,bool png=false,bool pack=false) {
         wchar_t path[4096]{};
         OPENFILENAMEW of{sizeof(of)};
         of.hwndOwner=hwnd;
         of.lpstrFile=path;of.nMaxFile=4096;
         of.lpstrFilter=preset?L"Settings (*.json)\0*.json\0":png?L"PNG\0*.png\0":L"GIF\0*.gif\0";
         of.lpstrDefExt=preset?L"json":nullptr;
+        if(pack){
+            of.lpstrTitle=L"Name a new portable preset folder";
+            of.lpstrFilter=L"Portable folder (*.gpopack)\0*.gpopack\0";
+            of.lpstrDefExt=L"gpopack";
+        }
         of.Flags=OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST|(save?OFN_OVERWRITEPROMPT:OFN_FILEMUSTEXIST);
         return (save?GetSaveFileNameW(&of):GetOpenFileNameW(&of))?utf8(path):"";
+    }
+    void focusWidget(const std::string &key){
+        if(key.rfind("tw_",0)!=0)return;
+        for(int i=0;i<widgetCount;++i){
+            if(key==widgetKeys[i] || key.rfind(std::string(widgetKeys[i])+"_",0)==0 ||
+               (i==4 && (key=="tw_title" || key=="tw_caption"))){
+                widgetPreview=i;widgetPreviewUntil=GetTickCount64()+3500;return;
+            }
+        }
     }
     void commitEdit() {
         if(!hexKey.empty()){
@@ -887,6 +1060,7 @@ struct Editor : MenuText {
         wchar_t buf[2048]{};
         GetWindowTextW(edit,buf,2048);
         snapshot();obs_data_set_string(data(),editing.c_str(),utf8(buf).c_str());
+        focusWidget(editing);
         editing.clear();ShowWindow(edit,SW_HIDE);refresh();
     }
     void changed(){
@@ -901,17 +1075,13 @@ struct Editor : MenuText {
         double v=std::clamp(lo+step*std::round((x-drag.r.X)/drag.r.Width*(hi-lo)/step),lo,hi);
         if(real?obs_data_get_double(data(),key)==v:obs_data_get_int(data(),key)==int(v))return;
         if(real)obs_data_set_double(data(),key,v);else setNumber(key,int(v));
-        for(int i=0;i<5;++i){
-            const auto prefix=std::string(widgetKeys[i])+"_";
-            if(!strncmp(key,prefix.c_str(),prefix.size())){
-                widgetPreview=i;widgetPreviewUntil=GetTickCount64()+3500;break;
-            }
-        }
+        focusWidget(key);
         schedule();panelRefresh();
     }
     void field(Hit hit,float x){
         auto *p=hit.prop;
         const char *k=obs_property_name(p);
+        focusWidget(k);
         switch(obs_property_get_type(p)){
         case OBS_PROPERTY_BOOL:case OBS_PROPERTY_GROUP:
             snapshot();
@@ -958,7 +1128,7 @@ struct Editor : MenuText {
                     OPENFILENAMEW of{sizeof(of)};of.hwndOwner=hwnd;of.lpstrFile=buf;of.nMaxFile=4096;
                     of.lpstrFilter=L"Shell images\0*.png;*.gif\0";of.Flags=OFN_NOCHANGEDIR|OFN_FILEMUSTEXIST;
                     if(GetOpenFileNameW(&of))path=utf8(buf);
-                }else path=file(false,false,std::string(k).find("icon_")==0 || std::string(k)=="panel_png" || std::string(k)=="studio_map");
+                }else path=file(false,false,std::string(k).find("icon_")==0 || std::string(k)=="panel_png" || std::string(k)=="studio_map" || std::string(k)=="studio_emblem");
                 if(path.empty())return;
             }
             snapshot();obs_data_set_string(data(),k,path.c_str());if(!strcmp(k,"skin"))obs_data_set_bool(data(),"skin_enabled",true);break;}
@@ -976,8 +1146,46 @@ struct Editor : MenuText {
         if(next==Twitch)twitch::restore();
         page=next;scroll=0;query.clear();SetWindowTextW(search,L"");refresh(false);
     }
+    const char *finishAt(float x,float y){
+        if(page!=StudioPage || comparing || candidate || dropdown || shown.empty() ||
+           obs_data_get_int(data(),"studio_mode")!=2 || obs_data_get_bool(data(),"float_layout") ||
+           !viewport.Contains(x,y) || !controller.Contains(x,y))return nullptr;
+        float px=(x-controller.X)*800/controller.Width,py=(y-controller.Y)*520/controller.Height;
+        if(px<0 || py<0 || px>=800 || py>=520 || shown[(int(py)*800+int(px))*4+3]<96)return nullptr;
+        auto p=shownCamera.face(px,py);
+        bool ps=pads110::isPS(data());
+        if(obs_data_get_bool(data(),"lcd_enabled") && std::abs(p.x-400)<(ps?114:79) &&
+            std::abs(p.y-(ps?154:171))<(ps?65:50))return "studio_screen";
+        if(std::hypot(p.x-(ps?623:588),p.y-195)<91)return "studio_keys";
+        return p.y>300 && std::abs(p.x-400)>190?"studio_grips":"studio_shell";
+    }
+    void selectFinish(const char *key){
+        for(auto &f:fields)if(f.visible && !strcmp(obs_property_name(f.prop),key)){
+            HMENU menu=CreatePopupMenu();if(!menu)return;
+            AppendMenuW(menu,MF_DISABLED,0,wide_string(obs_property_description(f.prop)).c_str());
+            auto count=obs_property_list_item_count(f.prop);
+            for(size_t i=0;i<count;++i)
+                AppendMenuW(menu,MF_STRING|(selectedItem(f.prop,int(i))?MF_CHECKED:0),i+1,
+                            wide_string(obs_property_list_item_name(f.prop,i)).c_str());
+            POINT at{};GetCursorPos(&at);
+            int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON,at.x,at.y,0,hwnd,nullptr);
+            DestroyMenu(menu);
+            if(choice>0 && size_t(choice)<=count && obs_data_get_int(data(),key)!=choice-1){
+                snapshot();setNumber(key,choice-1);changed();
+            }
+            return;
+        }
+    }
     void canvas(float x,float y) {
-        const float u=(x-controller.X)*800/controller.Width,v=(y-controller.Y)*520/controller.Height;
+        if(page==StudioPage && !candidate && !comparing && obs_data_get_int(data(),"studio_mode")==2 &&
+           !obs_data_get_bool(data(),"float_layout")){
+            startYaw=int(obs_data_get_int(data(),"studio_yaw"));
+            startPitch=int(obs_data_get_int(data(),"studio_pitch"));
+            drag={{x,y,0,0},CameraView};
+            SetCapture(hwnd);
+            return;
+        }
+        const auto [u,v]=shownCamera.face((x-controller.X)*800/controller.Width,(y-controller.Y)*520/controller.Height);
         if(page==ButtonFx && query.empty()){
             const bool ps=pads110::isPS(data());
             const bool floating=obs_data_get_bool(data(),"float_layout");
@@ -1145,6 +1353,18 @@ struct Editor : MenuText {
                 if(it==folded.end())folded.push_back(id);else folded.erase(it);
                 panelRefresh();return;
             }
+            case CameraView:
+                if(y<56 || y>=h-64)return;
+                snapshot();
+                if(hit.index==3){
+                    for(auto k:{"studio_yaw","studio_pitch","studio_roll","studio_zoom","studio_perspective"})
+                        obs_data_unset_user_value(data(),k);
+                }else{
+                    obs_data_set_int(data(),"studio_yaw",(hit.index-1)*20);
+                    obs_data_set_int(data(),"studio_pitch",hit.index==1?0:-12);
+                    obs_data_set_int(data(),"studio_roll",0);
+                }
+                changed();return;
             case TransferTheme:case ResetMapping:
                 if(y<56||y>=h-64)return;
                 snapshot();
@@ -1168,6 +1388,26 @@ struct Editor : MenuText {
                 if(page==Display)for(int i=0;i<lcd_count;++i)for(auto suffix:{"on","order"})obs_data_unset_user_value(data(),lcd_key(i,suffix).c_str());
                 if(page==Floating)resetLayout();
                 scroll=0;changed();return;
+            case ExportPack:{
+                if(y<56 || y>=h-64)return;
+                unsigned selected=0;
+                for(size_t i=0;i<std::size(presetAssets);++i){
+                    auto &asset=presetAssets[i];
+                    auto src=wide_string(obs_data_get_string(data(),asset.key));
+                    if(src.empty())continue;
+                    Str question=Str(L"Include this file in the shared folder?\n\n")+asset.label+L"\n"+src+
+                        L"\n\nThe file will be copied with its embedded metadata.";
+                    int answer=MessageBoxW(hwnd,question.c_str(),L"Portable preset",MB_YESNOCANCEL|MB_DEFBUTTON2|MB_ICONQUESTION);
+                    if(answer==IDCANCEL || !answer)return;
+                    if(answer==IDYES)selected|=1u<<i;
+                }
+                auto path=file(true,true,false,true);
+                if(path.empty())return;
+                if(!exportPack(data(),wide_string(path.c_str()),selected))
+                    MessageBoxW(hwnd,L"Choose a new folder name and check that selected PNG and GIF files are readable.",L"Export failed",MB_ICONERROR);
+                else MessageBoxW(hwnd,L"Share the whole folder. Open preset.json with Browse JSON to preview it.",L"Portable preset saved",MB_OK);
+                return;
+            }
             case Save:case Load:{
                 bool save=hit.action==Save;
                 auto path=file(save,true);if(path.empty())return;
@@ -1179,6 +1419,7 @@ struct Editor : MenuText {
                     if(obs_data_save_json_pretty_safe(saved.get(),path.c_str(),"tmp",nullptr))return;
                 } else {
                     Data preset(obs_data_create_from_json_file(path.c_str()),obs_data_release);
+                    preset=unpackPreset(std::move(preset),path);
                     if(preset) {
                         inspect(std::move(preset),path);return;
                     }
@@ -1201,7 +1442,16 @@ struct Editor : MenuText {
             if(row!=dropRow){dropRow=row;panelRefresh();}
             return;
         }
-        if(moving>=0)moveLayout(x,y);
+        if(drag.action==CameraView){
+            bool snap=(GetKeyState(VK_SHIFT)&0x8000)!=0;
+            int yaw=cameraAngle(startYaw,x-drag.r.X,40,snap);
+            int pitch=cameraAngle(startPitch,y-drag.r.Y,30,snap);
+            if(obs_data_get_int(data(),"studio_yaw")==yaw && obs_data_get_int(data(),"studio_pitch")==pitch)return;
+            if(!drag.index){snapshot();drag.index=1;}
+            setNumber("studio_yaw",yaw);setNumber("studio_pitch",pitch);
+            schedule();panelRefresh();
+        }
+        else if(moving>=0)moveLayout(x,y);
         else if(drag.action==Scroll){
             scroll=limit*std::clamp((y-drag.r.Y-scrollGrab)/std::max(.01f,drag.r.Height),0.f,1.f);panelRefresh();
         }else if(drag.prop)slider(drag.prop,x);
@@ -1225,6 +1475,7 @@ struct Editor : MenuText {
         hwnd=window;
         search=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,0,0,1,1,hwnd,(HMENU)11,nullptr,nullptr);
         edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|ES_AUTOHSCROLL,0,0,1,1,hwnd,(HMENU)12,nullptr,nullptr);
+        SendMessageW(search,EM_SETLIMITTEXT,255,0);
         SendMessageW(search,0x1501,TRUE,LPARAM(L"Search settings"));
         RECT area{};SystemParametersInfoW(SPI_GETWORKAREA,0,&area,0);
         MONITORINFO mi{sizeof(mi)};
@@ -1314,6 +1565,9 @@ INT_PTR CALLBACK dialog(HWND wnd,UINT msg,WPARAM wp,LPARAM lp) {
             return FALSE;
         case WM_KEYDOWN:
             if(wp==VK_ESCAPE && e->sampling){ReleaseCapture();return TRUE;}
+            if(!e->dropdown && !e->sampling && wp=='F' && (GetKeyState(VK_CONTROL)&0x8000)){
+                SetFocus(e->search);SendMessageW(e->search,EM_SETSEL,0,-1);return TRUE;
+            }
             if(e->editingLayout() && !e->dropdown && e->layoutKey(wp))return TRUE;
             if(!e->dropdown && (GetKeyState(VK_CONTROL)&0x8000) && (wp=='Z'||wp=='Y')){
                 e->undoStep(wp=='Y'||(GetKeyState(VK_SHIFT)&0x8000));return TRUE;
@@ -1338,6 +1592,9 @@ INT_PTR CALLBACK dialog(HWND wnd,UINT msg,WPARAM wp,LPARAM lp) {
             if(LOWORD(wp)==IDCANCEL && e->sampling){ReleaseCapture();return TRUE;}
             if(LOWORD(wp)==IDCANCEL && !e->hexKey.empty()){
                 e->hexKey.clear();ShowWindow(e->edit,SW_HIDE);SetFocus(wnd);return TRUE;
+            }
+            if(LOWORD(wp)==IDCANCEL && !e->query.empty()){
+                SetWindowTextW(e->search,L"");SetFocus(wnd);return TRUE;
             }
             if(LOWORD(wp)==IDCANCEL){EndDialog(wnd,IDCANCEL);return TRUE;}
             if(LOWORD(wp)==IDOK){e->commitEdit();SetFocus(wnd);return TRUE;}
@@ -1375,6 +1632,7 @@ INT_PTR CALLBACK dialog(HWND wnd,UINT msg,WPARAM wp,LPARAM lp) {
         case WM_RBUTTONDOWN:
             e->hideTip();
             if(e->sampling){ReleaseCapture();return TRUE;}
+            if(auto key=e->finishAt(x,y)){e->selectFinish(key);return TRUE;}
             if(auto *p=e->under(x,y))e->pin(p);
             return TRUE;
         case WM_LBUTTONDOWN:
@@ -1426,7 +1684,15 @@ INT_PTR CALLBACK dialog(HWND wnd,UINT msg,WPARAM wp,LPARAM lp) {
                 e->scrollList(short(HIWORD(wp)),at.x/e->scale,at.y/e->scale);
                 return TRUE;
             }
-            if(e->viewport.Contains(at.x/e->scale,at.y/e->scale))e->zoom=std::clamp(e->zoom+.1f*delta,.5f,2.f);
+            if(e->viewport.Contains(at.x/e->scale,at.y/e->scale)){
+                if(e->page==StudioPage && !e->comparing && !e->candidate && obs_data_get_int(e->data(),"studio_mode")==2 && !obs_data_get_bool(e->data(),"float_layout")){
+                    int old=int(obs_data_get_int(e->data(),"studio_zoom"));
+                    int next=std::clamp(old+int(std::round(5*delta)),55,115);
+                    if(old!=next){e->snapshot();e->setNumber("studio_zoom",next);e->changed();}
+                    return TRUE;
+                }
+                e->zoom=std::clamp(e->zoom+.1f*delta,.5f,2.f);
+            }
             else {
                 float next=std::clamp(e->scroll-58*delta,0.f,e->limit);
                 if(next!=e->scroll){e->scroll=next;e->panelRefresh();}
@@ -1443,29 +1709,29 @@ INT_PTR CALLBACK dialog(HWND wnd,UINT msg,WPARAM wp,LPARAM lp) {
     }catch(...){EndDialog(wnd,-1);return TRUE;}
     return FALSE;
 }
+Data editSettings(obs_data_t *current,HWND parent){
+        Editor editor;
+        editor.draft=copy(current);
+        struct alignas(4) Template { DLGTEMPLATE dlg; WORD menu,cls; wchar_t title[32]; };
+        Template layout{{WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_MAXIMIZEBOX|WS_CLIPCHILDREN|DS_MODALFRAME,
+                         0,0,0,0,640,390},0,0,L"Controller Customizer"};
+        auto ret=DialogBoxIndirectParamW(GetModuleHandleW(nullptr),&layout.dlg,parent,dialog,LPARAM(&editor));
+        if(ret==IDOK)return copy(editor.data());
+        if(ret==-1)MessageBoxW(parent,L"Could not open the customizer. The standard properties remain available.",L"Gamepad Overlay",MB_ICONERROR);
+        return Data(nullptr,obs_data_release);
+}
 bool open(obs_properties_t *,obs_property_t *,void *context) {
     auto *source=obs_source_get_ref(static_cast<obs_source_t*>(context));
     if(!source)return false;
     bool applied=false;
     try {
-        Editor editor;
         Data current(obs_source_get_settings(source),obs_data_release);
-        editor.draft=copy(current.get());
-        struct alignas(4) Template { DLGTEMPLATE dlg; WORD menu,cls; wchar_t title[32]; };
-        Template layout{{WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_MAXIMIZEBOX|WS_CLIPCHILDREN|DS_MODALFRAME,
-                         0,0,0,0,640,390},0,0,L"Controller Customizer"};
-        HWND parent=GetActiveWindow();
-        auto ret=DialogBoxIndirectParamW(GetModuleHandleW(nullptr),&layout.dlg,parent,dialog,LPARAM(&editor));
-        if(ret==IDOK){obs_source_reset_settings(source,editor.data());applied=true;}
-        if(ret==-1)MessageBoxW(parent,L"Could not open the customizer. The standard properties remain available.",L"Gamepad Overlay",MB_ICONERROR);
+        auto edited=editSettings(current.get(),GetActiveWindow());
+        if(edited){
+            obs_source_reset_settings(source,edited.get());applied=true;
+        }
     }catch(...){blog(LOG_ERROR,"[gamepad-overlay] Customizer failed");}
     obs_source_release(source);
     return applied;
 }
 } // namespace customizer
-
-
-
-
-
-

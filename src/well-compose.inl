@@ -21,17 +21,22 @@ struct WellBackdrop {
 };
 // Composite only the stick's bounding square. Unmodified legacy layers bypass this path.
 template<class Paint>
-void composeWell(Graphics &g,const Overlay &o,size_t side,int id,Point center,float r,Paint paint){
+void composeWell(Graphics &g,Overlay &o,size_t side,int id,Point center,float r,Paint paint){
     auto &t=o.settings.tuning[side][id];
     auto &scene=o.scenes[side];
     const int style=o.settings.well_style[side];
     bool background=id==layer_count,modern=background && style>=pond;
     if(!modern && !t.custom){paint(g);return;}
     if(t.alpha==0)return;
-    const int n=modern?112:2*int(std::ceil(r));
+    // A stock opaque pond can be rasterized at its final diameter. Copy
+    // horizontal spans inside the rim, avoiding a second scaled GDI+ draw
+    // through a curved clip. Transformed and translucent layers use GDI+.
+    const bool direct=background && style==pond && !o.settings.floating && !t.custom;
+    const int n=modern && !direct?112:2*int(std::ceil(r));
     if(n<2)return;
     auto &pixels=modern?scene.pixels:scene.scratch;
-    bool cached=modern && scene.cachedStyle==style && scene.rendered==std::floor(o.time*30);
+    const double frame=std::floor(o.time*backgroundRate(o,style));
+    bool cached=modern && scene.cachedStyle==style && scene.rendered==frame && pixels.size()==size_t(n*n);
     if(!cached)pixels.assign(n*n,0);
     Bitmap tile(n,n,n*4,PixelFormat32bppARGB,reinterpret_cast<BYTE*>(pixels.data()));
     if(!cached){
@@ -40,7 +45,7 @@ void composeWell(Graphics &g,const Overlay &o,size_t side,int id,Point center,fl
             paintField(pixels.data(),n,style,scene,clock,t);
             Graphics local(&tile);local.SetSmoothingMode(SmoothingModeAntiAlias);
             paintDetails(local,n*.5f,style,scene,clock,t);
-            scene.cachedStyle=style;scene.rendered=std::floor(o.time*30);
+            scene.cachedStyle=style;scene.rendered=frame;
         }else{
             Graphics local(&tile);local.SetSmoothingMode(SmoothingModeAntiAlias);
             local.TranslateTransform(n*.5f-center.x,n*.5f-center.y);paint(local);
@@ -90,6 +95,21 @@ void composeWell(Graphics &g,const Overlay &o,size_t side,int id,Point center,fl
                     channel(src.GetG(),t.halo.GetG(),8),channel(src.GetB(),t.halo.GetB(),0))&0xffffff);
             }
         }
+    }
+    if(direct){
+        g.Flush(FlushIntentionSync);
+        const int cx=int(std::round(center.x)),cy=int(std::round(center.y));
+        for(int j=0;j<n;++j){
+            const int y=cy+j-n/2;
+            const float dy=y+.5f-center.y;
+            if(unsigned(y)>=height || std::abs(dy)>=r)continue;
+            const float span=std::sqrt(r*r-dy*dy);
+            const int left=std::max({0,cx-n/2,int(std::ceil(center.x-span-.5f))});
+            const int right=std::min({int(width),cx+n/2,int(std::ceil(center.x+span-.5f))});
+            if(right>left)std::memcpy(o.pixels.data()+(y*width+left)*4,
+                pixels.data()+(j*n+left-cx+n/2),(right-left)*4);
+        }
+        return;
     }
     auto saved=g.Save();
     g.SetInterpolationMode(InterpolationModeBilinear);

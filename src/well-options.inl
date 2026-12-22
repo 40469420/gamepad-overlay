@@ -48,6 +48,12 @@ void tuneDefaults(obs_data_t *v){
         for(auto &f:tuneFields)obs_data_set_default_int(v,(tunePrefix(side,id)+f.key).c_str(),f.initial);
 }
 struct WellScene {
+    struct Fish { Point pos{},vel{};float heading{},phase{}; };
+    std::array<Fish,5> fish{};
+    int stocked{};
+    bool rimArmed{true};
+    Point impact{};
+    float splashAge{2},splashPower{};
     double clock{};
     Point focus{},velocity{},last{};
     float energy{},kick{},wake{},age{9};

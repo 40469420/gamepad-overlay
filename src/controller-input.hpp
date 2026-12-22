@@ -58,6 +58,9 @@ inline std::atomic<unsigned> revision{1};
 inline std::atomic<bool> stopping{false};
 inline std::thread reader;
 inline std::map<SDL_JoystickID,Handle> opened;
+// An SDL instance ID lasts until unplug. Avoid opening the same unsuitable
+// generic HID on every discovery pass. Retry transient open failures later.
+inline std::map<SDL_JoystickID,Clock::time_point> skipped;
 inline std::vector<Handle*> order;
 inline int xslot(SDL_Joystick *joy){
     const char *path=SDL_GetJoystickPath(joy);
@@ -77,8 +80,18 @@ inline void discover(){
     }
     int count=0;
     SDL_JoystickID *ids=SDL_GetJoysticks(&count);
+    for(auto it=skipped.begin();it!=skipped.end();){
+        if(!ids || std::find(ids,ids+count,it->first)==ids+count)it=skipped.erase(it);
+        else ++it;
+    }
+    const auto now=Clock::now();
     for(int i=0;i<count;i++){
         auto id=ids[i];if(opened.count(id))continue;
+        auto skip=skipped.find(id);
+        if(skip!=skipped.end()){
+            if(skip->second>now && (skip->second!=Clock::time_point::max() || !SDL_IsGamepad(id)))continue;
+            skipped.erase(skip);
+        }
         auto type=SDL_GetJoystickTypeForID(id);
         bool mapped=SDL_IsGamepad(id);
         if(!mapped && type!=SDL_JOYSTICK_TYPE_GAMEPAD && type!=SDL_JOYSTICK_TYPE_UNKNOWN)continue;
@@ -86,6 +99,7 @@ inline void discover(){
         if(mapped)h.game=SDL_OpenGamepad(id);
         h.joy=h.game?SDL_GetGamepadJoystick(h.game):SDL_OpenJoystick(id);
         if(!h.joy || (!h.game && (SDL_GetNumJoystickAxes(h.joy)<2 || SDL_GetNumJoystickButtons(h.joy)<4))){
+            skipped[id]=h.joy?Clock::time_point::max():now+std::chrono::seconds(5);
             opened.erase(id);continue;
         }
         auto &v=h.value;
@@ -165,11 +179,20 @@ inline void collect(bool scan,bool battery){
     }
     if(changed)++revision;
 }
+inline void configurePolling(){
+    // We poll a private, statically linked SDL instance. SDL 3.2's group
+    // switches omit completion events, which otherwise fill the unread queue.
+    SDL_SetGamepadEventsEnabled(false);
+    SDL_SetJoystickEventsEnabled(false);
+    SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_UPDATE_COMPLETE,false);
+    SDL_SetEventEnabled(SDL_EVENT_JOYSTICK_UPDATE_COMPLETE,false);
+    SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED,false);
+}
 inline void run(){
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,"1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS,"0");
     if(!SDL_InitSubSystem(SDL_INIT_GAMEPAD)){blog(LOG_WARNING,"[Gamepad Overlay] Using XInput fallback");return;}
-    SDL_SetGamepadEventsEnabled(false);SDL_SetJoystickEventsEnabled(false);
+    configurePolling();
     try{
         auto scanAt=Clock::now();
         std::unique_ptr<void,decltype(&CloseHandle)> timer(
@@ -194,7 +217,7 @@ inline void run(){
             else std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
     }catch(...){blog(LOG_WARNING,"[Gamepad Overlay] Controller reader stopped");}
-    order.clear();opened.clear();
+    order.clear();opened.clear();skipped.clear();
     {std::lock_guard lock(gate);devices.clear();motion.clear();++revision;}
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }

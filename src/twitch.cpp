@@ -73,8 +73,10 @@ Response request(W url,W body={},W id={},W token={}){
     if(!raw.empty() && !JsonObject::TryParse(raw,obj))throw 1;
     return {int(result.StatusCode()),obj};
 }
+constexpr wchar_t readScopes[]=L"&scopes=moderator%3Aread%3Afollowers%20channel%3Aread%3Asubscriptions%20channel%3Aread%3Aredemptions%20user%3Aread%3Achat%20bits%3Aread";
 struct Auth {
     W id,token,refresh,uid,login;
+    bool bitsAllowed{};
     bool load(){
         PCREDENTIALW c=nullptr;
         if(!CredReadW(vault,CRED_TYPE_GENERIC,0,&c))return false;
@@ -98,8 +100,7 @@ struct Auth {
     }
     bool authorize(int g){
         if(!current(g))return false;
-        auto r=request(L"https://id.twitch.tv/oauth2/device",L"client_id="+id+
-           L"&scopes=moderator%3Aread%3Afollowers%20channel%3Aread%3Asubscriptions%20channel%3Aread%3Aredemptions%20user%3Aread%3Achat");
+        auto r=request(L"https://id.twitch.tv/oauth2/device",L"client_id="+id+readScopes);
         if(r.code!=200){status(r.code==429?L"Too many attempts. Wait a minute.":L"Check the Client ID and Public app type.");return false;}
         auto code=str(r.body,L"device_code");
         int interval=std::max(5,int(r.body.GetNamedNumber(L"interval",5)));
@@ -116,7 +117,7 @@ struct Auth {
         while(current(g)&&GetTickCount64()<until && wait(g,interval)){
             if(GetTickCount64()>=until)break;
             auto t=request(L"https://id.twitch.tv/oauth2/token",L"client_id="+id+L"&device_code="+encode(code)+
-                L"&scopes=moderator%3Aread%3Afollowers%20channel%3Aread%3Asubscriptions%20channel%3Aread%3Aredemptions%20user%3Aread%3Achat&grant_type=urn:ietf:params:oauth:grant-type:device_code");
+                readScopes+L"&grant_type=urn:ietf:params:oauth:grant-type:device_code");
             if(t.code==200){
                 std::lock_guard lock(guard);
                 if(!current(g))return false;
@@ -142,6 +143,9 @@ struct Auth {
         if(r.code==401)return false;
         if(r.code!=200)throw 1;
         uid=str(r.body,L"user_id");login=str(r.body,L"login");
+        bitsAllowed=false;
+        if(r.body.HasKey(L"scopes") && r.body.GetNamedValue(L"scopes").ValueType()==JsonValueType::Array)
+            for(auto scope:r.body.GetNamedArray(L"scopes"))bitsAllowed|=scope.GetString()==L"bits:read";
         return !uid.empty() && str(r.body,L"client_id")==id;
     }
 };
@@ -161,15 +165,30 @@ void stream(Auth const &a){
     std::lock_guard lock(guard);state.viewers=viewers;state.started=started;state.poll=GetTickCount64();
 }
 #include "emotes.inl"
+// Multiple sources consume the same bounded history independently. Session
+// totals include bursts even if several events arrive between video ticks.
+void record(Reaction kind,uint64_t now,unsigned amount=1,W reward={},W input={}){
+    static uint64_t serial=0;
+    if(state.recent.size()==32)state.recent.erase(state.recent.begin());
+    state.recent.push_back({++serial,now,kind,amount,std::move(reward),std::move(input)});
+    state.totals[kind]+=kind==Bits?amount:1;
+}
 void event(JsonObject payload){
     auto kind=str(payload.GetNamedObject(L"subscription"),L"type");
     auto e=payload.GetNamedObject(L"event");
     auto now=GetTickCount64();
     std::lock_guard lock(guard);
     if(kind==L"channel.follow"){state.follower=str(e,L"user_name");state.followAt=now;}
-    if(kind==L"channel.subscribe"){state.subscriber=str(e,L"user_name");state.subAt=now;}
+    if(kind==L"channel.subscribe"){
+        state.subscriber=str(e,L"user_name");state.subAt=now;record(Subscription,now);
+    }
+    if(kind==L"channel.raid" || kind==L"channel.bits.use"){
+        const bool raid=kind==L"channel.raid";
+        const double amount=e.GetNamedNumber(raid?L"viewers":L"bits",0);
+        if(amount>=1 && amount<=4294967295.)record(raid?Raid:Bits,now,unsigned(amount));
+    }
     if(kind==L"channel.channel_points_custom_reward_redemption.add"){
-        state.reward=str(e.GetNamedObject(L"reward"),L"title");state.rewardAt=now;
+        record(Redemption,now,1,str(e.GetNamedObject(L"reward"),L"title"),str(e,L"user_input").substr(0,8));
     }
     if(kind==L"channel.chat.clear")state.chat.clear();
     if(kind==L"channel.chat.message_delete" || kind==L"channel.chat.clear_user_messages"){
@@ -232,6 +251,15 @@ struct Link{
         auto s=inbox->messages.front();inbox->messages.pop_front();return s;
     }
 };
+W subscriptionBody(const W &kind,const W &uid,const W &sid){
+    W field=kind==L"channel.raid"?L"to_broadcaster_user_id":L"broadcaster_user_id";
+    W extra;
+    if(kind==L"channel.follow")extra=L",\"moderator_user_id\":\""+uid+L"\"";
+    if(kind.rfind(L"channel.chat.",0)==0)extra=L",\"user_id\":\""+uid+L"\"";
+    return L"{\"type\":\""+kind+L"\",\"version\":\""+(kind==L"channel.follow"?L"2":L"1")+
+        L"\",\"condition\":{\""+field+L"\":\""+uid+L"\""+extra+
+        L"},\"transport\":{\"method\":\"websocket\",\"session_id\":\""+sid+L"\"}}";
+}
 void listen(int g,Auth &a){
     status(L"Connecting to Twitch...");
     auto ws=std::make_unique<Link>(L"wss://eventsub.wss.twitch.tv/ws");
@@ -257,18 +285,16 @@ void listen(int g,Auth &a){
         if(type==L"session_welcome"){
             if(old){old.reset();continue;}
             W sid=str(payload.GetNamedObject(L"session"),L"id");
-            for(W kind:{L"channel.follow",L"channel.subscribe",L"channel.channel_points_custom_reward_redemption.add",L"channel.chat.message",L"channel.chat.message_delete",L"channel.chat.clear",L"channel.chat.clear_user_messages"}){
+            for(W kind:{L"channel.follow",L"channel.subscribe",L"channel.raid",L"channel.bits.use",L"channel.channel_points_custom_reward_redemption.add",L"channel.chat.message",L"channel.chat.message_delete",L"channel.chat.clear",L"channel.chat.clear_user_messages"}){
                 if(!current(g)||!users)return;
-                W extra;
-                if(kind==L"channel.follow")extra=L",\"moderator_user_id\":\""+a.uid+L"\"";
-                if(kind.rfind(L"channel.chat.",0)==0)extra=L",\"user_id\":\""+a.uid+L"\"";
-                W body=L"{\"type\":\""+kind+L"\",\"version\":\""+(kind==L"channel.follow"?L"2":L"1")+
-                    L"\",\"condition\":{\"broadcaster_user_id\":\""+a.uid+L"\""+extra+
-                    L"},\"transport\":{\"method\":\"websocket\",\"session_id\":\""+sid+L"\"}}";
+                if(kind==L"channel.bits.use" && !a.bitsAllowed)continue;
+                auto body=subscriptionBody(kind,a.uid,sid);
                 auto r=request(L"https://api.twitch.tv/helix/eventsub/subscriptions",body,a.id,a.token);
                 if(r.code!=202)++missing;
             }
-            status(missing?std::to_wstring(missing)+L" event types unavailable":L"Listening for events");
+            W summary=missing?std::to_wstring(missing)+L" event types unavailable":L"Listening for events";
+            if(!a.bitsAllowed)summary+=L" · Reconnect for Bits";
+            status(summary);
             {std::lock_guard lock(guard);if(current(g))state.live=true;}
             nextPoll=1;
         }else if(type==L"session_reconnect"){
@@ -350,6 +376,23 @@ void run(){
 void ensure(){if(!worker.joinable())worker=std::thread([]{try{run();}catch(...){status(L"Twitch unavailable");}});}
 }
 Snapshot read(){std::lock_guard lock(guard);return state;}
+#ifdef GAMEPAD_STREAM_TEST
+// Test the production parser and WebSocket subscription conditions offline.
+bool testEvents(){
+    init_apartment();
+    auto raid=JsonObject::Parse(subscriptionBody(L"channel.raid",L"123",L"demo")).GetNamedObject(L"condition");
+    auto bits=JsonObject::Parse(subscriptionBody(L"channel.bits.use",L"123",L"demo")).GetNamedObject(L"condition");
+    if(raid.HasKey(L"broadcaster_user_id") || str(raid,L"to_broadcaster_user_id")!=L"123" ||
+       str(bits,L"broadcaster_user_id")!=L"123")return false;
+    for(auto payload:{
+        LR"({"subscription":{"type":"channel.subscribe"},"event":{"user_name":"Alice"}})",
+        LR"({"subscription":{"type":"channel.raid"},"event":{"viewers":42}})",
+        LR"({"subscription":{"type":"channel.bits.use"},"event":{"bits":500}})",
+        LR"({"subscription":{"type":"channel.channel_points_custom_reward_redemption.add"},"event":{"user_input":"#1de0B2","reward":{"title":"Controller glow"}}})"
+    })event(JsonObject::Parse(payload));
+    return true;
+}
+#endif
 ImageBytes emote(const std::wstring &id){return fetchEmote(id);}
 unsigned imageRevision(){return revision.load();}
 void restore(){std::lock_guard lock(guard);ensure();}

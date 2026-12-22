@@ -2,9 +2,21 @@ uniform float4x4 ViewProj;
 uniform texture2d image;
 uniform texture2d geometry;
 uniform texture2d panorama;
+uniform texture2d gameFeed;
+uniform float4 detail;
+uniform float4 coating;
+uniform float4 glassDepth;
+uniform float4 optics;
+uniform float4 edgeA;
+uniform float4 edgeB;
+uniform float4 powerRGB;
+uniform float4 dyeA;
+uniform float4 dyeB;
 uniform texture2d field;
 uniform float4 lens;
 uniform float4 camera;
+uniform float4 rotationCS;
+uniform float4 studioAxes;
 uniform float4 wellL;
 uniform float4 wellR;
 uniform float4 finish;
@@ -14,6 +26,7 @@ uniform float4 directions;
 uniform float4 switches;
 uniform float4 lighting;
 uniform float4 press;
+uniform float4 assembly;
 uniform float4 triggers;
 uniform float4 pressure;
 uniform float4 capAB;
@@ -35,7 +48,7 @@ struct OutV{float4 pos:POSITION;float2 uv:TEXCOORD0;float2 region:TEXCOORD1;};
 OutV VS(Vert v){
     OutV o;
     float3 p=v.pos.xyz;
-    float part=floor((p.z+96.0)/256.0);
+    float part=floor((p.z+128.0)/256.0);
     float z=p.z-part*256.0;
     float2 xy=p.xy-float2(400.0,260.0);
     float cap=part>=8.0 && part<12.0?part-6.0:part;
@@ -45,7 +58,9 @@ OutV VS(Vert v){
         float pull=lerp(triggers.x,triggers.y,part-28.0);
         float a=pull*0.31;
         float h=xy.y+166.0;
-        xy.y=h*cos(a)-(z+18.0)*sin(a)-166.0;
+        // Follow the four-pixel travel in the artwork as the hinge turns.
+        // At full travel the trigger seats behind the lit bumper edge.
+        xy.y=h*cos(a)-(z+18.0)*sin(a)-166.0+4.0*pull;
         z=h*sin(a)+(z+18.0)*cos(a)-18.0;
     }else if(part>=13.0){
         // Stock D-pad. Other designs keep the continuous rocker below.
@@ -56,6 +71,19 @@ OutV VS(Vert v){
             float pivot=clamp(dot((p.xy-float2(304.05,308.39))/59.0,axis),-1.12,1.12);
             float push=key==13.0?directions.x:key==14.0?directions.y:key==15.0?directions.z:key==16.0?directions.w:pivot;
             z+=3.5-push*5.5;
+        }
+    }
+    if(lens.z>0.5){
+        if(cap>=2.0 && cap<=5.0){
+            z+=assembly.y*3.0+assembly.x*54.0;
+            float2 origin=cap==2.0?capAB.xy:cap==3.0?capAB.zw:cap==4.0?capXY.xy:capXY.zw;
+            xy+=assembly.x*(float2(18.0,-16.0)+(origin-float2(triggers.z,capAB.w))*0.24);
+        }else if(part>=28.0){
+            xy.y-=assembly.x*23.0;
+            z+=assembly.x*21.0;
+        }else if(part>=13.0 && part<23.0 && display.z>0.5){
+            xy+=assembly.x*float2(-24.0,triggers.z>610.0?-19.0:19.0);
+            z+=assembly.x*43.0;
         }
     }
     if(part==0.0 && lens.z>0.5){
@@ -75,10 +103,9 @@ OutV VS(Vert v){
         z+=hinge*(5.0-8.0*bumper);
         xy.y+=hinge*bumper*2.8;
         float2 glass=abs(p.xy-float2(400.0,lighting.y))-lighting.zw;
-        z+=display.x*2.8*(1.0-smoothstep(-5.0,6.0,max(glass.x,glass.y)));
+        z+=display.x*(2.8-8.0*glassDepth.y)*(1.0-smoothstep(-5.0,6.0,max(glass.x,glass.y)));
     }
-    float2 angles=lens.xy*0.22*lens.z;
-    float2 cs=cos(angles),sn=sin(angles);
+    float2 cs=rotationCS.xy,sn=rotationCS.zw;
     float x=xy.x*cs.x+z*sn.x;
     float z1=z*cs.x-xy.x*sn.x;
     float y=xy.y*cs.y+z1*sn.y;
@@ -100,9 +127,7 @@ float band(float x,float w){
 }
 float3 studio(float3 n,float rough){
     float3 ray=reflect(float3(0.0,0.0,-1.0),n);
-    float2 q=float2(dot(ray.xy,lamp.xy),dot(ray.xy,float2(-lamp.y,lamp.x)));
-    float angle=rig.z*6.2831853;
-    q=float2(q.x*cos(angle)-q.y*sin(angle),q.x*sin(angle)+q.y*cos(angle));
+    float2 q=float2(dot(ray.xy,studioAxes.xy),dot(ray.xy,studioAxes.zw));
     if(display.y>0.5){
         float2 uv=float2(0.5+atan2(q.x,ray.z)*0.15915494,0.25-asin(clamp(q.y,-1.0,1.0))*0.15915494);
         uv.x=frac(uv.x);
@@ -142,6 +167,12 @@ float3 liquid(float2 p,float side,float style){
     float4 state=field.Sample(linearSampler,uv);
     // Match the Classic ink transfer curve. No water caustics or surface
     // reflections in this volume. Unstirred pigment settles to RGB 7, 8, 11.
+    if(style==26.0){
+        float total=state.b+state.a;
+        float3 color=lerp(dyeB.rgb,dyeA.rgb,saturate(state.b/max(0.00001,total)));
+        float light=saturate(1.0-0.55*length(p+float2(0.32,0.42)));
+        return saturate(float3(0.027,0.031,0.043)+color*0.95*(1.0-exp(-2.4*total))*(0.76+0.24*light));
+    }
     if(style==4.0){
         float2 dx=float2(t.x,0.0),dy=float2(0.0,t.y);
         float edge=field.Sample(linearSampler,uv-dx).b-field.Sample(linearSampler,uv+dx).b
@@ -187,8 +218,7 @@ float3 liquid(float2 p,float side,float style){
     return saturate((float3(9.0,10.0,21.0)+intensity*film)/255.0);
 }
 float3 oriented(float3 n){
-    float2 angles=lens.xy*0.22;
-    float2 cs=cos(angles),sn=sin(angles);
+    float2 cs=rotationCS.xy,sn=rotationCS.zw;
     float x=n.x*cs.x+n.z*sn.x;
     float z=n.z*cs.x-n.x*sn.x;
     float y=n.y*cs.y+z*sn.y;
@@ -197,6 +227,53 @@ float3 oriented(float3 n){
 float3 materialNormal(float2 slope){
     if(lens.z>0.5)return oriented(normalize(float3(slope,1.0)));
     return normalize(float3(slope+lens.xy*0.21,1.0));
+}
+float3 reflectedGame(float2 uv,float3 n,float rough){
+    // Mirror the scene in the controller's local normal field. Widen the
+    // footprint of the reflection as the finish gets rougher.
+    float2 at=saturate(float2(1.0-uv.x,uv.y)*0.78+0.11+float2(-n.x,n.y)*0.34);
+    float2 stepUV=float2(0.052,0.092)*rough*rough;
+    float3 c=gameFeed.Sample(linearSampler,at).rgb*0.32;
+    c+=gameFeed.Sample(linearSampler,at+stepUV).rgb*0.17;
+    c+=gameFeed.Sample(linearSampler,at-stepUV).rgb*0.17;
+    c+=gameFeed.Sample(linearSampler,at+float2(stepUV.x,-stepUV.y)).rgb*0.17;
+    c+=gameFeed.Sample(linearSampler,at-float2(stepUV.x,-stepUV.y)).rgb*0.17;
+    return c*optics.x*(1.0-0.58*rough)*(0.41+0.59*(1.0-abs(n.z)));
+}
+float3 stripLight(float2 px){
+    float x=saturate((px.x-20.0)/760.0);
+    float energy=lerp(powerRGB.y,x<0.5?powerRGB.x:powerRGB.z,abs(2.0*x-1.0));
+    float3 hue=lerp(edgeA.rgb,edgeB.rgb,x);
+    if(optics.z>0.5){
+        float phase=atan2(px.y-270.0,px.x-400.0)+3.141593+6.283185*optics.w;
+        hue=0.54+0.46*cos(phase+float3(4.18879,2.0944,0.0));
+    }
+    return hue*optics.y*energy;
+}
+float randomCell(float2 p){
+    float3 seed=frac(floor(p).xyx*float3(0.1031,0.1030,0.0973));
+    seed+=dot(seed,seed.yzx+33.33);
+    return frac((seed.x+seed.y)*seed.z);
+}
+float3 coated(float3 base,float3 n,float2 px,float kind){
+    float edge=1.0-saturate(n.z);
+    float3 env=studio(n,0.13);
+    if(kind==1.0)return base*0.94+0.025;
+    if(kind==2.0)return base+env*(0.15+edge*0.4);
+    if(kind==3.0){
+        float streak=randomCell(float2(px.x*0.019,px.y*0.85))-0.5;
+        return base*0.76+env*(0.24+streak*0.21)+streak*0.08;
+    }
+    if(kind==4.0){
+        float2 uv=float2(px.x+px.y,px.x-px.y)*0.095;
+        float warp=frac((floor(uv.x)+floor(uv.y))*0.5);
+        float strand=sin(6.283185*lerp(uv.x,uv.y,warp*2.0));
+        return base*(0.60+0.11*strand)+env*(0.08+0.18*warp);
+    }
+    if(kind==5.0)return base*0.77+studio(n,0.82)*0.18+0.08+edge*0.24;
+    if(kind==6.0)return base*0.94+0.105*cos(float3(0.0,2.094,4.189)+n.x*5.0+n.y*3.0)+env*0.12;
+    if(kind==7.0)return base*0.68+randomCell(px)*0.072;
+    return base*0.35+env*0.68+edge*0.25;
 }
 float4 PS(OutV v):TARGET{
     float2 px=v.uv*float2(800.0,520.0);
@@ -211,7 +288,10 @@ float4 PS(OutV v):TARGET{
     }
     if(part>=13.0){
         clip(display.z-0.5);
-        if(part>=23.0)return float4(c.rgb*0.31+float3(0.028,0.029,0.031),lens.w);
+        if(part>=23.0){
+            float3 socket=c.rgb*0.31+float3(0.028,0.029,0.031);
+            return float4(lerp(socket,float3(0.05,0.052,0.06),saturate(assembly.x*7.0)),lens.w);
+        }
         if(part>=18.0){
             float wall=0.088+0.055*smoothstep(-4.0,7.0,v.region.y);
             return float4(wall,wall,wall+0.007,lens.w);
@@ -256,6 +336,21 @@ float4 PS(OutV v):TARGET{
             float keep=1.0-saturate(max(max(c.r,c.g),c.b)*1.3);
             c.rgb+=base*keep*(1.0-smoothstep(0.95,0.995,rad));
         }
+        if(optics.y>0.0){
+            float wall=pow(rad,5.0)*(0.52+0.35*dot(p,lamp.xy));
+            c.rgb+=stripLight(px)*wall*(1.0-c.rgb);
+        }
+        if(glassDepth.x>0.0){
+            float3 dome=materialNormal(p*0.45);
+            if(style==0.0){
+                float2 shift=(lens.xy*0.45-p)*glassDepth.x*(1.0-rad*rad)*3.0;
+                float3 under=image.Sample(linearSampler,v.uv+shift/float2(800.0,520.0)).rgb;
+                c.rgb=lerp(c.rgb,under,0.58*glassDepth.x);
+            }
+            float lipGlow=band(rad-0.936,0.024);
+            float3 reflection=studio(dome,0.14)*0.20+lipGlow*0.22;
+            c.rgb=saturate(c.rgb+glassDepth.x*reflection*(1.0-c.rgb));
+        }
         c.a*=lens.w;
         return c;
     }
@@ -263,17 +358,66 @@ float4 PS(OutV v):TARGET{
     float3 n=materialNormal(normal);
     float3 light=normalize(float3(lamp.xy,rig.x));
     float rough=finish.x;
+    float wear=0.0;
+    if(dot(detail,float4(1.0,1.0,1.0,1.0))>0.0){
+        float2 local=float2(min(px.x,800.0-px.x),px.y);
+        float2 finger=local-float2(128.0,323.0+42.0*step(400.0,px.x));
+        float2 whorl=float2(finger.x+finger.y*0.28,finger.y*0.75);
+        float ridges=length(whorl)+2.6*sin(whorl.x*0.14)+1.3*cos(whorl.y*0.19);
+        float printMask=(1.0-smoothstep(13.0,39.0,length(whorl)))*detail.x;
+        float oil=printMask*(0.50+0.50*sin(ridges*1.85));
+        float2 cut=float2(dot(px,float2(0.92,0.39)),dot(px,float2(-0.39,0.92)));
+        float scratch=smoothstep(0.95,1.0,randomCell(cut*float2(0.038,0.28)))*
+                      (1.0-smoothstep(0.03,0.24,abs(frac(cut.y*0.28)-0.5)))*detail.y;
+        float stipple=randomCell(px*0.78);
+        float rubber=detail.w*smoothstep(205.0,340.0,local.y)*(1.0-smoothstep(118.0,232.0,local.x));
+        float fleck=smoothstep(0.968,1.0,stipple)*detail.z;
+        float glint=saturate(dot(n,light)+0.33);
+        rough=clamp(rough+rubber*0.45-oil*0.27-fleck*0.32,0.05,1.0);
+        wear=(oil*0.10+scratch*0.23+fleck*0.36)*glint+rubber*(stipple*0.12-0.115);
+    }
     float3 spec=studio(n,rough)*finish.y*(1.18-rough*0.66);
     float diffuse=dot(light,n)-light.z;
     float shade=1.0+diffuse*lamp.z;
-    
+
     float grain=frac(52.982*frac(dot(floor(px),float2(0.06711,0.00584))))-0.5;
     float3 surface=c.rgb*shade+spec*lerp(float3(1.0,1.0,1.0),c.rgb,finish.w)+grain*finish.z;
+    surface+=wear;
+    if(coating.x>0.0)surface=coated(surface,n,px,coating.x);
+    if(coating.y>0.0){
+        float grip=smoothstep(236.0,348.0,px.y)*smoothstep(144.0,243.0,abs(px.x-400.0));
+        surface=lerp(surface,coated(c.rgb*shade,n,px,coating.y),grip);
+    }
+    if(optics.x>0.0)surface+=reflectedGame(v.uv,n,rough)*(1.0-c.rgb*0.55);
+    if(optics.y>0.0){
+        float rimLight=exp(-geo.a*2.9)+0.26*saturate(1.0-abs(n.z));
+        float wellLight=exp(-max(0.0,rad-1.0)*3.8);
+        surface+=stripLight(px)*(rimLight+wellLight*0.85)*(0.45+0.55*saturate(dot(n,light)));
+    }
     float2 disp=abs(px-float2(400.0,lighting.y))-float2(lighting.z,lighting.w);
     float distanceLCD=length(max(disp,float2(0.0,0.0)));
     float2 curve=disp+13.0;
     float lcdEdge=length(max(curve,float2(0.0,0.0)))+min(max(curve.x,curve.y),0.0)-13.0;
     if(display.x>0.5 || triggers.z>610.0)geo.b*=smoothstep(0.0,5.0,lcdEdge);
+    if(display.x>0.5 && lcdEdge<-2.0 && part==0.0){
+        float luminance=dot(c.rgb,float3(0.2126,0.7152,0.0722));
+        if(coating.w==1.0)c.rgb=saturate((c.rgb-0.04)*1.16);
+        if(coating.w==2.0)c.rgb=lerp(float3(0.07,0.13,0.09),float3(0.79,0.89,0.55),luminance);
+        if(coating.w==3.0){
+            float2 cell=frac(px/3.0)-0.5;
+            c.rgb=float3(1.0,0.64,0.19)*luminance*(1.0-0.65*smoothstep(0.30,0.55,length(cell)));
+        }
+        if(glassDepth.y>0.0){
+            float2 pane=(px-float2(400.0,lighting.y))/lighting.zw;
+            float3 shine=studio(materialNormal(pane*0.18),0.18);
+            c.rgb=c.rgb*(1.0-0.46*glassDepth.y*smoothstep(-9.0,-2.0,lcdEdge))
+                +glassDepth.y*(0.085*shine+0.18*band(lcdEdge+3.5,1.4));
+        }
+    }
+    if(display.x>0.5 && lcdEdge<-4.0 && optics.x>0.0){
+        float2 dome=(px-float2(400.0,lighting.y))/lighting.zw;
+        c.rgb+=reflectedGame(v.uv,materialNormal(dome*0.22),0.22)*0.38*(1.0-c.rgb);
+    }
     if(display.x>0.5 && distanceLCD<72.0){
         float2 sampleAt=float2(400.0,lighting.y)+clamp(px-float2(400.0,lighting.y),-lighting.zw*0.79,lighting.zw*0.79);
         float3 lcd=image.Sample(linearSampler,sampleAt/float2(800.0,520.0)).rgb;
@@ -291,7 +435,7 @@ float4 PS(OutV v):TARGET{
         float4 pool=saturate(1.0-abs(dist-25.5)/19.0);
         float bounce=dot(pool*pool,press);
         float occlusion=dot(saturate(1.0-abs(dist-27.0)/7.0),float4(1.0,1.0,1.0,1.0));
-        float2 cast=px+lamp.xy*(6.5*rig.w);
+        float2 cast=px+lamp.xy*((6.5+assembly.y*3.0+assembly.x*19.0)*rig.w);
         float4 shadow=float4(length((cast-bottom)*capScale),length((cast-rightCap)*capScale),length((cast-leftCap)*capScale),length((cast-top)*capScale));
         float shadeCap=dot(saturate(1.0-abs(shadow-25.0)/(3.5+8.0*rig.y)),1.0-travel*0.64);
         surface*=1.0-saturate(occlusion+shadeCap)*lamp.w*0.34;
@@ -299,6 +443,12 @@ float4 PS(OutV v):TARGET{
     }
     float edge=saturate(1.0-(rad-1.0)*9.0);
     surface*=1.0-edge*lamp.w*0.38;
+    if(assembly.z>0.5){
+        float3 fill=assembly.z<1.5?float3(0.49,0.21,0.67):assembly.z<2.5?float3(0.06,0.95,1.0):
+                    assembly.z<3.5?float3(0.17,0.22,0.56):float3(0.88,0.94,1.0);
+        float3 tint=lerp(sky.rgb,fill,saturate((px.x-90.0)/620.0));
+        surface=surface*(0.72+0.33*tint)+tint*(0.035+0.045*edge);
+    }
     c.rgb=lerp(c.rgb,saturate(surface),geo.b);
     // A fully pulled trigger can disappear behind its bumper. Show the
     // observed pressure on the front edge, independent of travel settings.
@@ -307,11 +457,13 @@ float4 PS(OutV v):TARGET{
         float value=lerp(pressure.x,pressure.y,right);
         float span=abs(px.x-lerp(pressure.z,pressure.w,right));
         float spanMax=triggers.z>610.0?41.0:50.0;
-        float active=saturate(value*14.0)*(1.0-smoothstep(spanMax-5.0,spanMax,span));
-        float strip=band(geo.a-0.25,0.29);
-        float fill=1.0-smoothstep(value*spanMax-2.0,value*spanMax+2.0,span);
-        float3 led=lerp(float3(0.05,0.06,0.08),glow.rgb,fill*strip);
-        c.rgb=lerp(c.rgb,led,active*(1.0-smoothstep(0.36,0.57,geo.a)));
+        float2 delta=float2(max(0.0,span-value*(spanMax-4.0)),geo.a*15.9375-4.0);
+        float distanceToStrip=length(delta);
+        float active=smoothstep(0.0,0.09,value);
+        float core=1.0-smoothstep(0.85,2.65,distanceToStrip);
+        float rim=1.0-smoothstep(2.3,4.6,distanceToStrip);
+        float3 led=lerp(c.rgb,float3(0.05,0.06,0.08),0.65*rim);
+        c.rgb=lerp(c.rgb,lerp(led,glow.rgb,core),active);
     }
     if(part>=2.0 && part<6.0){
         float2 center=part==2.0?capAB.xy:part==3.0?capAB.zw:part==4.0?capXY.xy:capXY.zw;
@@ -321,6 +473,7 @@ float4 PS(OutV v):TARGET{
         float3 sheen=studio(dome,0.42)*finish.y*(0.24+0.51*bevel);
         c.rgb*=0.90+0.10*smoothstep(-4.0,6.0,v.region.y)+lamp.z*(dot(dome,light)-light.z);
         c.rgb=saturate(c.rgb+sheen);
+        if(coating.z>0.0)c.rgb=saturate(coated(c.rgb,dome,px,coating.z));
     }
     c.a*=lens.w;
     return c;
