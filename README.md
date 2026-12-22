@@ -6,9 +6,7 @@ Show stick movement, trigger pulls and button presses directly in OBS Studio. Pi
 
 **[Download for Windows x64](https://github.com/40469420/gamepad-overlay/releases/download/v2.0.0/gamepad-overlay-v2.0.0-setup.exe)** · [Manual ZIP](https://github.com/40469420/gamepad-overlay/releases/download/v2.0.0/gamepad-overlay-v2.0.0-windows-x64.zip) · [Gaming PC sender](https://github.com/40469420/gamepad-overlay/releases/download/v2.0.0/gamepad-overlay-v2.0.0-sender.zip) · [Release notes](https://github.com/40469420/gamepad-overlay/releases/tag/v2.0.0)
 
-| Xbox · Satin White | PlayStation · Sakura |
-|:---:|:---:|
-| ![Satin White Xbox with Ink in Water stick wells and Bad Apple on the LCD](docs/satin.gif) | ![Pink PlayStation shell with moving koi and illuminated buttons](docs/sakura.gif) |
+![Gamepad Overlay 2.0 trailer showing 3D Studio, interactive controller environments, Twitch reactions and layered LCD displays](docs/gamepad-overlay-2.0.gif)
 
 ## Get started
 
