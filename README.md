@@ -4,7 +4,7 @@
 
 Show stick movement, trigger pulls and button presses directly in OBS Studio. Pick an Xbox or PlayStation layout, then style it in the Controller Customizer while you watch the preview.
 
-**[Download for Windows x64](https://github.com/40469420/gamepad-overlay/releases/download/v2.0.0/gamepad-overlay-v2.0.0-setup.exe)** · [Manual ZIP](https://github.com/40469420/gamepad-overlay/releases/download/v2.0.0/gamepad-overlay-v2.0.0-windows-x64.zip) · [Gaming PC sender](https://github.com/40469420/gamepad-overlay/releases/download/v2.0.0/gamepad-overlay-v2.0.0-sender.zip) · [Release notes](https://github.com/40469420/gamepad-overlay/releases/tag/v2.0.0)
+**[Download for Windows x64](https://github.com/40469420/gamepad-overlay/releases/download/v2.0.1/gamepad-overlay-v2.0.1-setup.exe)** · [Manual ZIP](https://github.com/40469420/gamepad-overlay/releases/download/v2.0.1/gamepad-overlay-v2.0.1-windows-x64.zip) · [Gaming PC sender](https://github.com/40469420/gamepad-overlay/releases/download/v2.0.1/gamepad-overlay-v2.0.1-sender.zip) · [Release notes](https://github.com/40469420/gamepad-overlay/releases/tag/v2.0.1)
 
 ![Gamepad Overlay 2.0 trailer showing 3D Studio, interactive controller environments, Twitch reactions and layered LCD displays](docs/gamepad-overlay-2.0.gif)
 
@@ -31,7 +31,7 @@ Open **3D Studio** and drag the controller to rotate it. Hold **Shift** while dr
 
 - **Rendering** — Choose Classic, GPU Studio or 3D Studio in **Controller Customizer → 3D Studio → Studio rendering**. You can see the selected renderer in the Customizer. Click **Apply** to update the OBS canvas.
 - **Twitch** — Show chat, alerts and channel stats on the LCD while GIFs and Spotify continue playing underneath.
-- **Stick wells** — Set each stick independently. Try Koi Pond, Liquid Mercury or Aurora, then layer trails, radar blips and rim impacts.
+- **Stick wells** — Set each stick independently. Use **Stick wells → Stick line thickness (%)** to scale Trail, Stick tension and Elastic tether on both sticks. The default is 100%. Try Koi Pond, Liquid Mercury or Aurora, then layer trails, radar blips and rim impacts.
 - **Shell and buttons** — Change materials, lighting, button colors, icons and press depth. Add your own animated shell skin.
 - **LCD** — Play a GIF, show Spotify desktop playback, combine both, or arrange custom layers. The circular logo display can play its own GIF.
 - **Presets** — Save a personal JSON backup before experimenting. A shareable JSON omits local media paths and private text. Choose **Export portable folder** to include selected PNG or GIF files. Each file is optional and retains its embedded metadata. Review the files before sharing.
@@ -152,7 +152,7 @@ The Customizer renders Studio previews in a separate Direct3D context. A static 
 
 ## Build from source
 
-To build the installer, use the [complete source ZIP](https://github.com/40469420/gamepad-overlay/releases/download/v2.0.0/gamepad-overlay-v2.0.0-source.zip). If building from a Git checkout, copy `bad-apple.gif` from the manual ZIP to `data/obs-plugins/gamepad-overlay/` before staging.
+To build the installer, use the [complete source ZIP](https://github.com/40469420/gamepad-overlay/releases/download/v2.0.1/gamepad-overlay-v2.0.1-source.zip). If building from a Git checkout, copy `bad-apple.gif` from the manual ZIP to `data/obs-plugins/gamepad-overlay/` before staging.
 
 Use Visual Studio 2022 with C++ build tools, the Windows SDK, CMake 3.24 or newer and matching x64 [OBS development files](https://github.com/obsproject/obs-studio/tree/31.1.2).
 
@@ -162,7 +162,7 @@ cmake --build build --config Release
 cmake --install build --config Release --prefix stage
 ```
 
-CMake downloads SDL 3.2.28 on the first build. The standalone sender builds alongside the plugin. To package the staged files, run `./installer/build-installer.ps1 -Stage ./stage -Output ./gamepad-overlay-v2.0.0-setup.exe` in PowerShell.
+CMake downloads SDL 3.2.28 on the first build. The standalone sender builds alongside the plugin. To package the staged files, run `./installer/build-installer.ps1 -Stage ./stage -Output ./gamepad-overlay-v2.0.1-setup.exe` in PowerShell.
 
 The OBS package should export `OBS::libobs`. For separate headers and libraries, replace the prefix argument with `-DOBS_INCLUDE_DIR="C:/path/to/include" -DOBS_IMPORT_LIBRARY="C:/path/to/obs.lib"`. Include the generated OBS configuration header.
 

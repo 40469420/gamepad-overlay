@@ -41,6 +41,59 @@ Track sampleTrack(bool dusk){
     stream->Read(t.cover.data(),ULONG(t.cover.size()),nullptr);stream->Release();
     return t;
 }
+void stickLineCheck(){
+    auto data=customizer::copy();
+    auto v=data.get();
+    auto obj=std::make_unique<Overlay>();
+    auto &o=*obj;
+    o.previewOnly=o.thumbnailOnly=true;
+    obs_data_set_bool(v,"lcd_enabled",false);
+    obs_data_set_int(v,"left_void",0);
+    obs_data_set_int(v,"right_void",0);
+    obs_data_set_int(v,"accent",RGB(255,255,255));
+    update(&o,v);
+    check(o.settings.stickLineScale==1.f,"existing stick line thickness");
+    check(customizer::category("sticks","well_line_width")==customizer::Wells,"line slider location");
+    auto setWidth=[&](int percent){
+        obs_data_set_int(v,"well_line_width",percent);
+        update(&o,v);
+    };
+    setWidth(-1);
+    check(o.settings.stickLineScale==.25f,"minimum line thickness");
+    setWidth(999);
+    check(o.settings.stickLineScale==6.f,"maximum line thickness");
+    setWidth(300);
+    customizer::Data saved(obs_data_create_from_json(obs_data_get_json(v)),obs_data_release);
+    auto restored=customizer::copy(saved.get());
+    update(&o,restored.get());
+    check(o.settings.stickLineScale==3.f,"preset line thickness");
+    // Compare stroke coverage away from the marker and rim, on both plain wells.
+    auto coverage=[&](int side,int layer,int percent){
+        setWidth(percent);
+        o.pad.sThumbLX=o.pad.sThumbRX=32767;
+        o.settings.layers[side].fill(false);
+        o.settings.layers[side][layer]=true;
+        o.trails[side]={{{0,0},o.time-.01},{{1,0},o.time}};
+        o.trail_visible_until[side]=o.time+1;
+        Bitmap image(128,128,PixelFormat32bppARGB);
+        {
+            Graphics g(&image);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            stick(g,o,side,{64,64},56);
+        }
+        int sum=0;
+        for(int y=48;y<80;++y)for(int x=74;x<102;++x){
+            Color pixel;
+            image.GetPixel(x,y,&pixel);
+            sum+=pixel.GetR();
+        }
+        return sum;
+    };
+    for(int side=0;side<2;++side)for(auto layer:{trail_layer,tension,elastic}){
+        int normal=coverage(side,layer,100),bold=coverage(side,layer,400);
+        check(normal>0 && bold>normal*2,"thicker stick lines on both sticks");
+    }
+}
 void lensCheck(){
     LcdOptions settings;
     settings.density=80;settings.bleed=.3f;settings.curvature=.7f;
@@ -75,7 +128,7 @@ void sampledEdges(){
     auto overlay=std::make_unique<Overlay>();auto &o=*overlay;
     o.settings.lcd_mode=history_mode;o.settings.lcd_enabled=true;o.connected=true;
     o.forceFrame=false;o.time=5;
-    pads110::MotionBatch batch;
+    pads110::MotionBatch batch{};
     auto stamp=pads110::Clock::now();
     auto add=[&](int age,WORD bits,BYTE trigger=0){
         auto &f=batch.frames[batch.count++];f.stamp=stamp-std::chrono::milliseconds(age);
@@ -347,7 +400,7 @@ int main(int argc,char **argv){
     check(guard.rate(30)==30,"disable resets cadence");
     GdiplusStartupInput init;GdiplusStartup(&gdiplus_token,&init,nullptr);
     pads110::devices.resize(1);auto &dev=pads110::devices[0];dev.instance=77;dev.key=1077;
-    sampledEdges();lensCheck();idleEmbers();logic();renderDetails(argc==2 && !strcmp(argv[1],"--movie"));
+    stickLineCheck();sampledEdges();lensCheck();idleEmbers();logic();renderDetails(argc==2 && !strcmp(argv[1],"--movie"));
     GdiplusShutdown(gdiplus_token);
     puts("Detail checks passed");
     return 0;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(gamepad-overlay VERSION 2.0.0 LANGUAGES C CXX)
+project(gamepad-overlay VERSION 2.0.1 LANGUAGES C CXX)
 set(GAMEPAD_OVERLAY_PRERELEASE "")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/plugin-version.txt" "${PROJECT_VERSION}${GAMEPAD_OVERLAY_PRERELEASE}\n")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/plugin-version.txt" DESTINATION data/obs-plugins/gamepad-overlay)

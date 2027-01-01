@@ -165,6 +165,7 @@ struct Settings : ComponentLayout {
     bool hide{};
     int slot{};
     float left_radius{}, right_radius{}, trail_seconds{};
+    float stickLineScale{1.f};
     Color shell, accent;
     Color glow{0, 0, 0, 0};
     bool full_face_color{};
@@ -1654,6 +1655,7 @@ void applyConfig(void *data, obs_data_t *values) {
     settings.left_radius = float(std::clamp(obs_data_get_int(values, "left"), 30LL, 76LL));
     settings.right_radius = float(std::clamp(obs_data_get_int(values, "right"), 30LL, 90LL));
     settings.trail_seconds = float(std::clamp(obs_data_get_int(values, "trail"), 0LL, 1500LL)) / 1000.f;
+    settings.stickLineScale = float(std::clamp(obs_data_get_int(values, "well_line_width"), 25LL, 600LL)) / 100.f;
     constexpr std::array<long long, 7> finishes{0,        0xefefea, 0xefefea, 0x48633d,
                                                 0x654a32, 0x3e39ac, 0x906370};
     const auto finish = std::clamp(obs_data_get_int(values, "finish"), 0LL, 6LL);
@@ -3424,7 +3426,7 @@ void draw_stick_layers(Graphics &g, const Overlay &overlay, size_t index, Point 
         g.DrawEllipse(&boundary, center.x-r, center.y-r, 2*r, 2*r);
     }
     if (enabled[tension] && travel > .015f) {
-        Pen cord(tint_layer(BYTE(80 + 145 * travel)), 1.6f - .75f * travel);
+        Pen cord(tint_layer(BYTE(80 + 145 * travel)), (1.6f - .75f * travel) * overlay.settings.stickLineScale);
         const float bend = reach * travel * (1.f - travel) * .55f*tuning[tension].sense;
         for (float side : {-1.f, 1.f}) {
             const float x = -side * input.y / travel * bend;
@@ -3659,7 +3661,7 @@ void stick(Graphics &g, Overlay &overlay, size_t index, Point center, float radi
         if(used<4)return;
         float remaining=(level+.5f)/24.f;
         Pen pen(Color(BYTE(235 * remaining), accent.GetR(), accent.GetG(), accent.GetB()),
-                (1.f + 2.2f * remaining)*trailTune.density);
+                (1.f + 2.2f * remaining)*trailTune.density*cfg.stickLineScale);
         pen.SetLineCap(LineCapRound,LineCapRound,DashCapRound);
         pen.SetLineJoin(LineJoinRound);
         g.DrawBeziers(&pen,curves,used);
@@ -5206,6 +5208,7 @@ void defaults(obs_data_t *values) {
     obs_data_set_default_int(values, "right", 76);
     obs_data_set_default_bool(values,layer_keys[trail_layer],true);
     obs_data_set_default_int(values, "trail", 330);
+    obs_data_set_default_int(values, "well_line_width", 100);
     obs_data_set_default_int(values,"shell_clarity",85);
     obs_data_set_default_int(values,"resin_tint",0xffedde);
     obs_data_set_default_int(values,"led_color",0xffce96);
@@ -5421,6 +5424,7 @@ obs_properties_t *customizer_fields() {
     pads110::populate(obs_properties_add_list(controller,"slot","Input device",OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT),-1);
     obs_properties_add_int_slider(sticks, "left", "Left stick radius", 30, 76, 1);
     obs_properties_add_int_slider(sticks, "right", "Right stick radius", 30, 90, 1);
+    obs_properties_add_int_slider(sticks, "well_line_width", "Stick line thickness (%)", 25, 600, 5);
     for (const auto &option :
          {std::pair{"left_void", "Left stick style"}, std::pair{"right_void", "Right stick style"}}) {
         auto *style = obs_properties_add_list(sticks, option.first, option.second, OBS_COMBO_TYPE_LIST,

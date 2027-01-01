@@ -220,7 +220,7 @@ int category(const std::string &group,const std::string &k) {
     if(group=="display") return Display;
     if(group=="activity") return k.rfind("studio_",0)==0?StudioPage:Idle;
     if(group=="float_layout") return Floating;
-    if(k=="well_mix" || k=="well_spread" || k.find("well_ink_")==0)return Wells;
+    if(k=="well_line_width" || k=="well_mix" || k=="well_spread" || k.find("well_ink_")==0)return Wells;
     if(group=="stick_rim_impact") return Rim;
     if(group=="sticks") return k=="left"||k=="right"||k=="left_void"||k=="right_void" || k.find("well_left_")==0 || k.find("well_right_")==0 ? Wells:Effects;
     if(k.find("face_")!=std::string::npos || k.find("icon")!=std::string::npos) return Buttons;

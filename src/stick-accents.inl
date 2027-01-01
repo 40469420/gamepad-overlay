@@ -74,7 +74,7 @@ void accent7(Graphics &g,const Overlay &o,size_t side,int id,Point center,float 
     }else if(id==elastic){
         Point p=prev(int(6*t.life/t.rate));
         p.x=head.x+(p.x-head.x)*t.sense;p.y=head.y+(p.y-head.y)*t.sense;
-        Pen thread(mix7(a,b,travel,110+130*travel),1.7f*t.density);
+        Pen thread(mix7(a,b,travel,110+130*travel),1.7f*t.density*o.settings.stickLineScale);
         g.DrawBezier(&thread,center.x,center.y,p.x,p.y,head.x+(head.x-p.x)*.34f,head.y+(head.y-p.y)*.34f,head.x,head.y);
     }else if(id==satellites){
         int count=std::max(1,int(3*t.density));

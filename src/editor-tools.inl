@@ -167,6 +167,7 @@ void showTip(){
     else if(k=="music_sensitivity")hint+=L"\nRaise for quiet tracks. Lower if the lights stay bright between beats.";
     else if(k=="music_release")hint+=L"\nShort fades separate beats. Longer fades smooth the glow.";
     else if(k=="trail")hint+=L"\nHow long the stick path stays visible after movement.";
+    else if(k=="well_line_width")hint+=L"\nScales Trail, Stick tension and Elastic tether lines on both sticks. 100% keeps the original thickness.";
     else if(k=="lcd_mode")hint+=L"\nUse Custom layers to combine GIFs, music, text and more.";
     else if(k=="tw_clock")hint+=L"\nUses the local Windows clock. Enable the main LCD to show cards.";
     else if(k=="tw_counter_source")hint+=L"\nButton counts belong to this source. Twitch totals are shared for this sign-in.";
